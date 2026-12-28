@@ -1,0 +1,15 @@
+# chave de assinatura e senha: nunca versionar/publicar
+*.keystore
+*.jks
+.keystore-pass
+# artefatos de build
+bin/
+obj/
+dist/
+*.apk
+*.aab
+# interno do mantenedor (não vai ao repositório público)
+PUBLICAR.md
+# ambiente
+.vs/
+*.user

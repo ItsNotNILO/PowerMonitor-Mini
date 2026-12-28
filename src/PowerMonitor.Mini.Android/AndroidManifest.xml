@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <!-- INTERNET aqui é só para falar com a tomada na rede local (Wi-Fi de casa). Sem nuvem, sem analytics.
+       usesCleartextTraffic: a Tapo fala HTTP puro na rede local e o IP dela varia (não dá para
+       restringir por domínio no networkSecurityConfig); sem isso o Android bloquearia a tomada. -->
+  <uses-permission android:name="android.permission.INTERNET" />
+  <!-- NÃO declarar a activity aqui: quem declara é o atributo [Activity(MainLauncher=true)]
+       no MainActivity.cs. Declarar nos dois lugares gera DOIS ícones no launcher, um deles
+       apontando para uma classe que não existe (bug da 0.1.0: não abria). -->
+  <application android:label="PowerMonitor Mini" android:icon="@mipmap/ic_launcher"
+      android:theme="@style/AppTheme" android:usesCleartextTraffic="true"
+      android:allowBackup="false" />
+</manifest>

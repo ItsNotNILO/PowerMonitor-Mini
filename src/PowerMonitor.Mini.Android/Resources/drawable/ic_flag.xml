@@ -1,0 +1,10 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="24" android:viewportHeight="24"
+    android:tint="#FFFFFF">
+  <!-- bandeirinha do esboço aprovado: mastro + pano ondulado (mesmo desenho do protótipo) -->
+  <path android:fillColor="#FFFFFF"
+      android:pathData="M3.8,3h2.4v18H3.8z"/>
+  <path android:fillColor="#FFFFFF"
+      android:pathData="M5,4c4,-2 7,2 12,0v8c-5,2 -8,-2 -12,0z"/>
+</vector>

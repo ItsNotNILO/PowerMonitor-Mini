@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <!-- Paleta do protótipo aprovado (tema escuro) -->
+  <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
+    <item name="android:colorAccent">#FFB224</item>
+    <item name="android:windowBackground">#0E131B</item>
+    <item name="android:statusBarColor">#0E131B</item>
+    <item name="android:navigationBarColor">#0E131B</item>
+    <item name="android:windowLightStatusBar">false</item>
+    <item name="android:windowLightNavigationBar">false</item>
+    <item name="android:fontFamily">sans</item>
+  </style>
+  <color name="pm_bg">#0E131B</color>
+  <color name="pm_card">#161D27</color>
+  <color name="pm_card2">#1B2431</color>
+  <color name="pm_line">#26303E</color>
+  <color name="pm_text">#EEF2F7</color>
+  <color name="pm_muted">#93A1B3</color>
+  <color name="pm_faint">#64748A</color>
+  <color name="pm_amber">#FFB224</color>
+  <color name="pm_amber_soft">#24FFB224</color>
+  <color name="pm_teal">#2DD4BF</color>
+  <color name="pm_teal_soft">#1F2DD4BF</color>
+  <color name="pm_red">#F87171</color>
+  <color name="pm_red_soft">#1FF87171</color>
+  <color name="pm_green">#4ADE80</color>
+  <color name="pm_green_soft">#244ADE80</color>
+  <color name="pm_nav">#0E131B</color>
+  <color name="pm_on_amber">#231600</color>
+  <color name="pm_accent">#FFB224</color>
+  <color name="pm_bar">#F59E0B</color>
+  <color name="pm_danger">#F87171</color>
+  <color name="pm_ok">#4ADE80</color>
+  <color name="pm_launcher_bg">#0E131B</color>
+</resources>

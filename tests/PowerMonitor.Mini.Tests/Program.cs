@@ -131,20 +131,20 @@ Check("timeout não é auth", !AuthError.IsAuthError("a tomada não respondeu a 
 Check("erro de rede não é auth", !AuthError.IsAuthError("Connection refused"));
 
 // 10) Senha só para endereço local
-Check("IP de casa aceito", PlugHost.ValidateLocal("192.168.18.145") is null);
+Check("IP de casa aceito", PlugHost.ValidateLocal("192.168.1.50") is null);
 Check("IP com porta aceito", PlugHost.ValidateLocal("10.0.0.5:80") is null);
 Check("IP público recusado", PlugHost.ValidateLocal("8.8.8.8") is not null);
 Check("domínio público recusado", PlugHost.ValidateLocal("evil.com") is not null);
 Check("https recusado (downgrade)", PlugHost.ValidateLocal("https://192.168.1.5") is not null);
 Check("IPv6 recusado com motivo", PlugHost.ValidateLocal("::1") is not null);
-Check("nome .local aceito", PlugHost.ValidateLocal("tapo-pc.local") is null);
+Check("nome .local recusado (0.1.7)", PlugHost.ValidateLocal("tapo-pc.local") is not null);
 var publicHostThrew = false;
 try { _ = new TapoClientPowerSource("8.8.8.8", "a@b.c", "x"); }
 catch (ArgumentException) { publicHostThrew = true; }
 Check("construtor Tapo recusa host público", publicHostThrew);
 
 // 11) Dispose não derruba operação seguinte (ObjectDisposedException do semáforo)
-var disposedSource = new TapoClientPowerSource("127.0.0.1:9", "a@b.c", "x");
+var disposedSource = new TapoClientPowerSource("192.168.1.50", "a@b.c", "x");
 disposedSource.Dispose();
 disposedSource.Dispose();
 var afterDispose = await disposedSource.ReadStateAsync();
@@ -219,6 +219,213 @@ Check("acréscimos iguais aos do AppSettings (sem divergência silenciosa)",
 Check("texto de acessibilidade nomeia a vigente",
     flagRed2.AccessibilityText.Contains("vermelha patamar 2")
     && flagNone.AccessibilityText.Contains("não configurada"));
+
+// 17) Meses anteriores no Histórico (0.1.6): trimestres, recorte, navegação, demo
+var dec28 = new DateTimeOffset(2026, 12, 28, 19, 36, 0, TimeSpan.FromHours(-3));
+var quartersDec = DailyHistory.QuarterStarts(dec28);
+Check("dezembro pede Q3+Q4 (setembro a dezembro)",
+    quartersDec.Count == 2 && quartersDec[0] == new DateTime(2026, 7, 1)
+    && quartersDec[1] == new DateTime(2026, 10, 1));
+var quartersJan = DailyHistory.QuarterStarts(new DateTimeOffset(2027, 1, 15, 10, 0, 0, TimeSpan.FromHours(-3)));
+Check("janeiro pede Q4 do ano anterior + Q1",
+    quartersJan.Count == 2 && quartersJan[0] == new DateTime(2026, 10, 1)
+    && quartersJan[1] == new DateTime(2027, 1, 1));
+Check("mês mais antigo navegável é o atual - 3",
+    DailyHistory.EarliestMonth(dec28) == new DateTime(2026, 9, 1)
+    && DailyHistory.EarliestMonth(new DateTimeOffset(2027, 2, 3, 0, 0, 0, TimeSpan.FromHours(-3)))
+        == new DateTime(2026, 11, 1));
+Check("navegação presa aos limites (0 = atual, -3 = mais antigo)",
+    DailyHistory.ClampOffset(-9) == -3 && DailyHistory.ClampOffset(2) == 0
+    && DailyHistory.ClampOffset(-2) == -2
+    && DailyHistory.MonthForOffset(dec28, -3) == new DateTime(2026, 9, 1)
+    && DailyHistory.MonthForOffset(dec28, -99) == new DateTime(2026, 9, 1)
+    && DailyHistory.MonthForOffset(new DateTimeOffset(2027, 1, 15, 0, 0, 0, TimeSpan.FromHours(-3)), -1)
+        == new DateTime(2026, 12, 1));
+// Q3 (92 dias) + Q4 (92 dias) contínuos, 1000 Wh/dia
+var q3 = Enumerable.Repeat(1000.0, 92).ToArray();
+var q4 = Enumerable.Repeat(2000.0, 92).ToArray();
+var combined = DailyHistory.Combine(new[] { (new DateTime(2026, 7, 1), q3), (new DateTime(2026, 10, 1), q4) });
+Check("trimestres contínuos juntam numa série só",
+    combined is { } c && c.Start == new DateTime(2026, 7, 1) && c.Wh.Length == 184);
+var sepSlice = combined!.SliceForOffset(dec28, -3);
+Check("setembro recortado inteiro (30 dias, mês fechado)",
+    sepSlice is { IsComplete: true, IsCurrent: false } && sepSlice.DailyWh.Length == 30
+    && Near(sepSlice.TotalKwh, 30));
+var decSlice = combined.SliceForOffset(dec28, 0);
+Check("dezembro recortado até hoje (28 dias, completo até hoje)",
+    decSlice is { IsComplete: true, IsCurrent: true } && decSlice.DailyWh.Length == 28
+    && Near(decSlice.TotalKwh, 56));
+Check("mês fora da série e mês futuro devolvem null (vazio honesto)",
+    combined.Slice(2026, 6, dec28) is null && combined.Slice(2027, 1, dec28) is null);
+// trimestre anterior curto demais = buraco: descarta em vez de alinhar por suposição
+var gapped = DailyHistory.Combine(new[]
+    { (new DateTime(2026, 7, 1), Enumerable.Repeat(1000.0, 80).ToArray()), (new DateTime(2026, 10, 1), q4) });
+Check("buraco entre trimestres descarta o trecho antigo",
+    gapped is { } g && g.Start == new DateTime(2026, 10, 1)
+    && g.SliceForOffset(dec28, -3) is null && g.SliceForOffset(dec28, 0) is not null);
+Check("sem trimestre nenhum, sem série",
+    DailyHistory.Combine(Array.Empty<(DateTime, double[])>()) is null);
+// mês parcial: série começa no meio de outubro
+var midStart = new DailyHistory(new DateTime(2026, 10, 15), Enumerable.Repeat(500.0, 75).ToArray());
+var octSlice = midStart.Slice(2026, 10, dec28);
+Check("mês que começa no meio sai parcial e com o dia certo",
+    octSlice is { IsComplete: false, FirstDay: 15 } && octSlice.DailyWh.Length == 17);
+// mês atual truncado: só até dia 10
+var truncated = new DailyHistory(new DateTime(2026, 10, 1), Enumerable.Repeat(500.0, 61 + 10).ToArray());
+var truncSlice = truncated.SliceForOffset(dec28, 0);
+Check("mês atual truncado sai parcial (não finge fechado)",
+    truncSlice is { IsComplete: false, IsCurrent: true } && truncSlice.DailyWh.Length == 10);
+// zero em mês passado não é medição
+var zeroHistory = new DailyHistory(new DateTime(2026, 9, 1),
+    Enumerable.Repeat(0.0, 30).Concat(Enumerable.Repeat(900.0, 61 + 28)).ToArray());
+Check("mês passado zerado é reconhecido como sem consumo",
+    zeroHistory.SliceForOffset(dec28, -3) is { HasConsumption: false }
+    && zeroHistory.SliceForOffset(dec28, -1) is { HasConsumption: true });
+// demonstração acompanha: meses anteriores coerentes para navegar sem a tomada real
+var (demoHistStart, demoHistWh) = DemoPlug.DailyHistoryWh(demoNow);
+var demoHistory = new DailyHistory(demoHistStart, demoHistWh);
+Check("demonstração gera do mês -3 até hoje",
+    demoHistStart == new DateTime(2026, 9, 1) && demoHistWh.Length == 30 + 31 + 30 + 27);
+Check("demonstração: novembro fechado e com consumo",
+    demoHistory.SliceForOffset(demoNow, -1) is { IsComplete: true, HasConsumption: true } nov
+    && nov.DailyWh.Length == 30 && nov.TotalKwh > 0);
+Check("demonstração: recorte de dezembro bate com o mês da tela Agora",
+    demoHistory.SliceForOffset(demoNow, 0) is { IsComplete: true } demoDec
+    && Near(demoDec.TotalKwh, demoMonth, 0.05),
+    demoHistory.SliceForOffset(demoNow, 0)?.TotalKwh.ToString("F2") + " vs " + demoMonth.ToString("F2"));
+
+// 18) Auditoria 0.1.6 -> correções 0.1.7: endereço só IP privado literal (A3)
+Check("cadastro antigo com :80 normaliza para o IP",
+    PlugHost.NormalizeLocal("192.168.1.50:80") == "192.168.1.50"
+    && PlugHost.ValidateLocal("192.168.1.50:80") is null);
+Check("cadastro antigo com http:// normaliza",
+    PlugHost.NormalizeLocal("http://192.168.1.50") == "192.168.1.50");
+Check("nome sem ponto recusado", PlugHost.ValidateLocal("tapo") is not null);
+Check("localhost recusado", PlugHost.ValidateLocal("localhost") is not null);
+Check("loopback recusado com motivo",
+    PlugHost.ValidateLocal("127.0.0.1") is { } loopback && loopback.Contains("loopback"));
+Check("CGNAT recusado", PlugHost.ValidateLocal("100.64.1.5") is not null);
+Check("link-local recusado", PlugHost.ValidateLocal("169.254.1.5") is not null);
+Check("porta diferente recusada", PlugHost.ValidateLocal("192.168.1.50:8080") is not null);
+Check("faixas privadas aceitas",
+    PlugHost.ValidateLocal("10.0.0.5") is null
+    && PlugHost.ValidateLocal("172.16.0.5") is null
+    && PlugHost.ValidateLocal("172.31.255.5") is null
+    && PlugHost.ValidateLocal("172.32.0.5") is not null);
+Check("forma curta/hex/octal recusada",
+    PlugHost.ValidateLocal("192.168.1") is not null
+    && PlugHost.ValidateLocal("0xc0a80132") is not null
+    && PlugHost.ValidateLocal("0300.0250.1.1") is not null
+    && PlugHost.ValidateLocal("3232235826") is not null);
+Check("IP mascarado não mostra o completo",
+    PlugHost.Mask("192.168.1.50") == "192.168.*.*");
+var localNameThrew = false;
+try { _ = new TapoClientPowerSource("tapo-pc.local", "a@b.c", "x"); }
+catch (ArgumentException) { localNameThrew = true; }
+Check("construtor Tapo recusa nome .local ao conectar", localNameThrew);
+var savedPortSource = new TapoClientPowerSource("192.168.1.50:80", "a@b.c", "x");
+savedPortSource.Dispose();
+Check("construtor Tapo aceita cadastro salvo com :80", true);
+
+// 19) Freio anti-2203: reconhecimento + orçamento persistido (A4)
+Check("401 reconhecido como recusa", AuthError.IsAuthError("HTTP 401 Unauthorized"));
+Check("Forbidden reconhecido como recusa", AuthError.IsAuthError("403 Forbidden"));
+Check("mensagem da biblioteca reconhecida",
+    AuthError.IsAuthError("Authentication failed: invalid credentials"));
+var budgetNow = new DateTimeOffset(2026, 12, 28, 20, 0, 0, TimeSpan.FromHours(-3));
+var budget = LoginBudget.RecordAuthFailure(LoginBudgetState.Empty, budgetNow);
+Check("automático não retenta após recusa",
+    !LoginBudget.CanAttempt(budget, budgetNow, explicitAction: false, out _));
+Check("explícito pode tentar após 1 recusa",
+    LoginBudget.CanAttempt(budget, budgetNow, explicitAction: true, out _));
+budget = LoginBudget.RecordAuthFailure(budget, budgetNow);
+budget = LoginBudget.RecordAuthFailure(budget, budgetNow);
+Check("3 recusas: nem explícito durante o resfriamento",
+    !LoginBudget.CanAttempt(budget, budgetNow.AddMinutes(5), explicitAction: true, out var coolReason)
+    && coolReason is not null && coolReason.Contains("2203"));
+Check("após resfriamento, explícito tenta e automático não",
+    LoginBudget.CanAttempt(budget, budgetNow.AddMinutes(31), explicitAction: true, out _)
+    && !LoginBudget.CanAttempt(budget, budgetNow.AddMinutes(31), explicitAction: false, out _));
+Check("sucesso zera o orçamento",
+    LoginBudget.RecordSuccess().AuthFailures == 0
+    && LoginBudget.CanAttempt(LoginBudget.RecordSuccess(), budgetNow, false, out _));
+Check("editar credencial zera o orçamento",
+    LoginBudget.ResetForCredentialEdit().AuthFailures == 0);
+
+// 20) Tetos de resposta/histórico e relógio conferido
+Check("resposta gigante recusada antes do JSON",
+    HistorySeries.Parse(new string('x', HistorySeries.MaxResponseChars + 1),
+        1, 60, out var bigProblem) is null && bigProblem is not null);
+Check("lista gigante recusada antes de montar valores",
+    HistorySeries.Parse(
+        "{\"error_code\":0,\"result\":{\"start_timestamp\":1,\"interval\":60,\"data\":["
+        + string.Join(",", Enumerable.Repeat("1", 500)) + "]}}",
+        1, 60, out _, maxValues: 168) is null);
+Check("sem start_timestamp não alinha por suposição",
+    HistorySeries.Parse("{\"error_code\":0,\"result\":{\"interval\":60,\"data\":[5]}}",
+        1, 60, out var noStart) is null && noStart is not null);
+Check("sem interval não alinha por suposição",
+    HistorySeries.Parse("{\"error_code\":0,\"result\":{\"start_timestamp\":1,\"data\":[5]}}",
+        1, 60, out var noInterval) is null && noInterval is not null);
+Check("sem local_time avisa em vez de pular a conferência",
+    HistorySeries.Parse("{\"error_code\":0,\"result\":{\"start_timestamp\":1,\"interval\":60,\"data\":[5]}}",
+        1, 60, out var noClock, now: nowRef) is null && noClock!.Contains("relógio"));
+Check("hora acima do teto físico recusada (5 kWh numa hora)",
+    HistorySeries.Parse("{\"error_code\":0,\"result\":{\"start_timestamp\":1,\"interval\":60,\"data\":[5000]}}",
+        1, 60, out _) is null);
+Check("dia acima do teto físico recusado (100 kWh num dia)",
+    HistorySeries.Parse("{\"error_code\":0,\"result\":{\"start_timestamp\":1,\"interval\":1440,\"data\":[100000]}}",
+        1, 1440, out _) is null);
+var futureSeries = Enumerable.Repeat(1000.0, 168).ToArray();
+var todayCapped = HistoryWindow.TodayKwh(futureSeries, seriesStart,
+    new DateTimeOffset(2026, 12, 27, 12, 30, 0, TimeSpan.FromHours(-3)));
+Check("horas futuras de hoje não somam no cartão Hoje",
+    todayCapped is { } tc && Near(tc, 13.0), todayCapped?.ToString("F1") ?? "null");
+
+// 21) Fila baixa: bandeira desconhecida, demo desligada, nome limitado
+var flagUnknown = TariffFlagState.FromBilling("roxa", 0.911111);
+Check("bandeira desconhecida marcada, não vira verde",
+    flagUnknown.IsUnknownFlag && !flagUnknown.IsConfigured && !flagUnknown.IsLit("green"));
+Check("sem conta não é bandeira desconhecida",
+    !TariffFlagState.FromBilling("green", 0).IsUnknownFlag);
+Check("demonstração desligada não soma hoje/mês",
+    DemoPlug.TodayKwh(demoNow, isOn: false) == 0
+    && DemoPlug.MonthKwh(demoNow, isOn: false) == 0);
+Check("demonstração desligada zera histórico",
+    DemoPlug.HourlyWh(demoHourlyStart, 168, demoNow, isOn: false).All(v => v == 0)
+    && DemoPlug.DailyHistoryWh(demoNow, isOn: false).Wh.All(v => v == 0));
+Check("nome com quebra de linha limpo e limitado",
+    PlugInput.CleanName("Ventilador\nsala") == "Ventiladorsala"
+    && PlugInput.CleanName(new string('a', 100))!.Length == PlugInput.MaxNameLength
+    && PlugInput.CleanName("   ") is null);
+Check("e-mail plausível conferido",
+    PlugInput.LooksLikeEmail("a@b.com") && !PlugInput.LooksLikeEmail("sem-arroba")
+    && !PlugInput.LooksLikeEmail(new string('a', 250) + "@b.com"));
+
+// 22) PDF: tetos e trecho quadrático limitado
+Check("PDF acima do teto de bytes recusado",
+    !BillPdfReader.TryExtractText(new byte[BillPdfReader.MaxPdfBytes + 1], out _, out var bigPdf)
+    && bigPdf.Contains("20 MB"));
+var manyDates = string.Join(" ", Enumerable.Repeat("01/01/2026", 5000));
+var dateWatch = System.Diagnostics.Stopwatch.StartNew();
+var triple = EdpBillParser.Parse(manyDates).PreviousReadingDate;
+Check("milhares de datas repetidas não congelam a leitura",
+    dateWatch.Elapsed < TimeSpan.FromSeconds(5),
+    dateWatch.ElapsedMilliseconds + " ms");
+Check("tripla de datas repetidas não inventa ciclo", triple is null);
+// Timeout de regex da importação é real (0.1.7): padrão catastrófico tem que
+// lançar RegexMatchTimeoutException no teto configurado, não congelar — é
+// essa exceção que o catch da tela de importação trata.
+var regexWatch = System.Diagnostics.Stopwatch.StartNew();
+TimeSpan? regexTimeoutSeen = null;
+try { BillRegex.Match(new string('a', 40) + "!", @"(a+)+$"); }
+catch (System.Text.RegularExpressions.RegexMatchTimeoutException ex) { regexTimeoutSeen = ex.MatchTimeout; }
+Check("regex da importação estoura no timeout configurado (catch alcançável)",
+    regexTimeoutSeen == BillRegex.MatchTimeout
+    && BillRegex.MatchTimeout == TimeSpan.FromSeconds(2)
+    && regexWatch.Elapsed < TimeSpan.FromSeconds(10),
+    regexWatch.ElapsedMilliseconds + " ms, teto " + BillRegex.MatchTimeout);
+
 
 Console.WriteLine(failures == 0 ? "\nTODOS OS TESTES PASSARAM" : $"\n{failures} TESTE(S) FALHARAM");
 return failures == 0 ? 0 : 1;

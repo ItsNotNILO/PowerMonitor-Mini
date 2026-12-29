@@ -68,19 +68,19 @@ public static class PlugDiscovery
         var http = PlugHttp.ScanClient;
         try
         {
-            using (var response = await http.GetAsync(baseUrl + "/shelly", ct))
+            using (var response = await http.GetAsync(baseUrl + "/shelly", HttpCompletionOption.ResponseHeadersRead, ct))
             {
                 if (response.IsSuccessStatusCode)
                 {
-                    var plug = ParseShelly(await response.Content.ReadAsStringAsync(ct), hostText);
+                    var plug = ParseShelly(await PlugHttp.ReadCappedStringAsync(response, PlugHttp.MaxResponseBytes, ct), hostText);
                     if (plug is not null) return plug;
                 }
             }
 
-            using var tasmota = await http.GetAsync(baseUrl + "/cm?cmnd=Status%202", ct);
+            using var tasmota = await http.GetAsync(baseUrl + "/cm?cmnd=Status%202", HttpCompletionOption.ResponseHeadersRead, ct);
             if (tasmota.IsSuccessStatusCode)
             {
-                var text = await tasmota.Content.ReadAsStringAsync(ct);
+                var text = await PlugHttp.ReadCappedStringAsync(tasmota, PlugHttp.MaxResponseBytes, ct);
                 if (text.Contains("StatusFWR", StringComparison.Ordinal))
                     return new DiscoveredPlug("tasmota", hostText, "Tasmota " + ReadTasmotaVersion(text));
             }

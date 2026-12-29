@@ -6,6 +6,44 @@ using PowerMonitor.Core.Settings;
 namespace PowerMonitor.Core.Billing;
 
 /// <summary>
+/// Regex da importação de conta, sempre com timeout explícito por chamada.
+/// O PDF vem de fora (WhatsApp/e-mail): um texto malicioso pode prender um
+/// regex em backtracking e congelar a leitura. O timeout padrão global
+/// (REGEX_DEFAULT_MATCH_TIMEOUT) NÃO serve aqui: ele só é lido no primeiro
+/// uso de Regex do processo, e o app já usou regex antes da importação —
+/// configurá-lo na hora de importar não teria efeito e o catch de
+/// RegexMatchTimeoutException na tela continuaria inalcançável. Por isso
+/// todo regex deste arquivo passa por aqui (nunca Regex.* direto).
+/// </summary>
+public static class BillRegex
+{
+    /// <summary>Teto de cada casamento individual; o primeiro que estourar
+    /// lança RegexMatchTimeoutException e recusa o PDF inteiro.</summary>
+    public static readonly TimeSpan MatchTimeout = TimeSpan.FromSeconds(2);
+
+    public static Match Match(string input, string pattern) =>
+        Regex.Match(input, pattern, RegexOptions.None, MatchTimeout);
+
+    public static Match Match(string input, string pattern, RegexOptions options) =>
+        Regex.Match(input, pattern, options, MatchTimeout);
+
+    public static MatchCollection Matches(string input, string pattern) =>
+        Regex.Matches(input, pattern, RegexOptions.None, MatchTimeout);
+
+    public static MatchCollection Matches(string input, string pattern, RegexOptions options) =>
+        Regex.Matches(input, pattern, options, MatchTimeout);
+
+    public static bool IsMatch(string input, string pattern) =>
+        Regex.IsMatch(input, pattern, RegexOptions.None, MatchTimeout);
+
+    public static string Replace(string input, string pattern, string replacement) =>
+        Regex.Replace(input, pattern, replacement, RegexOptions.None, MatchTimeout);
+
+    // Escape não casa texto nenhum: sem timeout, só repassa.
+    public static string Escape(string str) => Regex.Escape(str);
+}
+
+/// <summary>
 /// Resultado da leitura de uma conta de luz (um "modelo" de distribuidora): cada campo diz se foi
 /// encontrado ou não (null = não encontrado — nada é inventado). A confirmação na tela mostra os valores
 /// e deixa corrigir antes de salvar.
@@ -312,7 +350,7 @@ public static class DistributorRegistry
         foreach (var model in Models)
         {
             var byName = model.NameSignals.Any(s =>
-                Regex.IsMatch(normalized, @"\b" + Regex.Escape(Normalize(s)) + @"\b"));
+                BillRegex.IsMatch(normalized, @"\b" + BillRegex.Escape(Normalize(s)) + @"\b"));
             var byCnpj = model.CnpjSignals.Any(c => digitRuns.Any(run => run == c));
             if (byCnpj) cnpjMatches.Add(model);
             if (byName || byCnpj) matches.Add(model);
@@ -333,7 +371,7 @@ public static class DistributorRegistry
     // Bloco a bloco, para não juntar números vizinhos e inventar um CNPJ que não existe.
     internal static IEnumerable<string> DigitRuns(string text)
     {
-        foreach (Match m in Regex.Matches(text, @"\d[\d\./\-]*\d|\d"))
+        foreach (Match m in BillRegex.Matches(text, @"\d[\d\./\-]*\d|\d"))
         {
             var digits = new string(m.Value.Where(char.IsDigit).ToArray());
             if (digits.Length > 0) yield return digits;
@@ -345,7 +383,7 @@ public static class DistributorRegistry
     {
         var noAccents = new string(text.Normalize(NormalizationForm.FormD)
             .Where(c => CharUnicodeInfo.GetUnicodeCategory(c) != UnicodeCategory.NonSpacingMark).ToArray());
-        return Regex.Replace(noAccents.ToUpperInvariant(), @"\s+", " ");
+        return BillRegex.Replace(noAccents.ToUpperInvariant(), @"\s+", " ");
     }
 }
 
@@ -359,20 +397,20 @@ public static class EdpBillParser
     public const string DistributorId = "edp-sp";
     public const string DistributorName = "EDP São Paulo";
 
-    private static readonly Regex DatePattern = new(@"\d{2}/\d{2}/\d{4}", RegexOptions.Compiled);
+    private static readonly Regex DatePattern = new(@"\d{2}/\d{2}/\d{4}", RegexOptions.Compiled, BillRegex.MatchTimeout);
 
     public static BillImportResult Parse(string text) => Parse(text, DistributorId, DistributorName);
 
     public static BillImportResult Parse(string text, string distributorId, string distributorName)
     {
-        var norm = Regex.Replace(text, @"\s+", " ");
+        var norm = BillRegex.Replace(text, @"\s+", " ");
         var result = new BillImportResult { DistributorId = distributorId, DistributorName = distributorName };
 
         // Itens TUSD e TE: "0605 TUSD - Consumo kWh 228,0000 0,59210526 135,00 6,58 135,00 18,000 24,30 ..."
         // Colunas depois do preço unitário: total, (outro), base de cálculo, alíquota do ICMS, valor do ICMS.
-        var tusd = Regex.Match(norm, @"TUSD\s*-\s*Consumo\s+kWh\s+(\S+)\s+(\S+)(?:\s+\S+){3}\s+(\S+)");
-        var tusdUnit = Regex.Match(norm, @"TUSD\s*-\s*Consumo\s+kWh\s+(\S+)\s+(\S+)");
-        var te = Regex.Match(norm, @"\bTE\s*-\s*Consumo\s+kWh\s+(\S+)\s+(\S+)");
+        var tusd = BillRegex.Match(norm, @"TUSD\s*-\s*Consumo\s+kWh\s+(\S+)\s+(\S+)(?:\s+\S+){3}\s+(\S+)");
+        var tusdUnit = BillRegex.Match(norm, @"TUSD\s*-\s*Consumo\s+kWh\s+(\S+)\s+(\S+)");
+        var te = BillRegex.Match(norm, @"\bTE\s*-\s*Consumo\s+kWh\s+(\S+)\s+(\S+)");
 
         double? tusdValue = tusdUnit.Success ? Num(tusdUnit.Groups[2].Value) : null;
         double? teValue = te.Success ? Num(te.Groups[2].Value) : null;
@@ -386,8 +424,8 @@ public static class EdpBillParser
 
         // Tributos: "PIS 192,42 1,06 2,04" e "COFINS 192.42 4,890 9.40" (base, alíquota, valor).
         // O segundo número é a alíquota; os separadores decimais variam (vírgula ou ponto) entre as linhas.
-        var pis = Regex.Match(norm, @"\bPIS\s+(\S+)\s+(\S+)\s+(\S+)");
-        var cofins = Regex.Match(norm, @"\bCOFINS\s+(\S+)\s+(\S+)\s+(\S+)");
+        var pis = BillRegex.Match(norm, @"\bPIS\s+(\S+)\s+(\S+)\s+(\S+)");
+        var cofins = BillRegex.Match(norm, @"\bCOFINS\s+(\S+)\s+(\S+)\s+(\S+)");
         double? pisValue = pis.Success ? Num(pis.Groups[2].Value) : null;
         double? cofinsValue = cofins.Success ? Num(cofins.Groups[2].Value) : null;
         if (pisValue is < 0 or > 30) pisValue = null;
@@ -398,7 +436,7 @@ public static class EdpBillParser
         Match? redPeriodMatch = null;
         foreach (var (name, flag) in new[] { ("VERDE", "green"), ("AMARELA", "yellow"), ("VERMELHA", "red") })
         {
-            var m = Regex.Match(norm, name + @"\s*:\s*.*?(\d{2}/\d{2}/\d{4})\s*a\s*(\d{2}/\d{2}/\d{4})", RegexOptions.Singleline);
+            var m = BillRegex.Match(norm, name + @"\s*:\s*.{0,120}?(\d{2}/\d{2}/\d{4})\s*a\s*(\d{2}/\d{2}/\d{4})", RegexOptions.Singleline);
             if (m.Success && ParseDate(m.Groups[1].Value) is { } start && ParseDate(m.Groups[2].Value) is { } end && end >= start)
             {
                 periods.Add((flag, start, end));
@@ -415,12 +453,15 @@ public static class EdpBillParser
         // sequência (data atual, dias, próxima data) fecha a conta: atual − anterior = dias, e a
         // próxima é depois da atual.
         DateTime? prev = null, last = null, next = null;
-        var dates = DatePattern.Matches(norm).Cast<Match>().ToList();
+        var dates = DatePattern.Matches(norm).Cast<Match>().Take(200).ToList();
         foreach (var d1 in dates)
         {
             if (ParseDate(d1.Value) is not { } first) continue;
-            var rest = norm.Substring(d1.Index + d1.Length);
-            var m = Regex.Match(rest, @"(\d{2}/\d{2}/\d{4})\s+(\d{1,2})\s+(\d{2}/\d{2}/\d{4})");
+            // janela curta depois da data: varrer o resto inteiro por data era
+            // quadrático num PDF com milhares de datas repetidas
+            var restStart = d1.Index + d1.Length;
+            var rest = norm.Substring(restStart, Math.Min(160, norm.Length - restStart));
+            var m = BillRegex.Match(rest, @"(\d{2}/\d{2}/\d{4})\s+(\d{1,2})\s+(\d{2}/\d{2}/\d{4})");
             if (!m.Success) continue;
             if (ParseDate(m.Groups[1].Value) is not { } second || ParseDate(m.Groups[3].Value) is not { } third) continue;
             if (!int.TryParse(m.Groups[2].Value, out var days)) continue;
@@ -447,8 +488,8 @@ public static class EdpBillParser
         {
             // kWh sob a outra bandeira, quando a linha do adicional traz (o valor em R$/kWh dela não
             // importa: é o adicional ANEEL com tributos, e o programa já tem o valor sem tributos).
-            var yellowKwh = Num(Regex.Match(norm, @"Adicional\s+Bandeira\s+Amarela\s+kWh\s+(\S+)").Groups[1].Value);
-            var redKwh = Num(Regex.Match(norm, @"Adicional\s+Bandeira\s+Vermelha\s+kWh\s+(\S+)").Groups[1].Value);
+            var yellowKwh = Num(BillRegex.Match(norm, @"Adicional\s+Bandeira\s+Amarela\s+kWh\s+(\S+)").Groups[1].Value);
+            var redKwh = Num(BillRegex.Match(norm, @"Adicional\s+Bandeira\s+Vermelha\s+kWh\s+(\S+)").Groups[1].Value);
             var kwh = activeFlag switch
             {
                 "green" => yellowKwh ?? redKwh,
@@ -526,7 +567,7 @@ internal static class BillParsing
     /// <summary>Mês/ano de referência da conta ("MAI/2023"): a primeira ocorrência de MMM/AAAA no texto.</summary>
     internal static (int Month, int Year)? ReferenceMonthYear(string norm)
     {
-        var m = Regex.Match(norm, @"\b(JAN|FEV|MAR|ABR|MAI|JUN|JUL|AGO|SET|OUT|NOV|DEZ)/(\d{4})\b");
+        var m = BillRegex.Match(norm, @"\b(JAN|FEV|MAR|ABR|MAI|JUN|JUL|AGO|SET|OUT|NOV|DEZ)/(\d{4})\b");
         if (!m.Success) return null;
         var month = MonthNumber(m.Groups[1].Value);
         return month > 0 && int.TryParse(m.Groups[2].Value, out var year) ? (month, year) : null;
@@ -547,7 +588,7 @@ internal static class BillParsing
         var idx = norm.IndexOf(marker, StringComparison.Ordinal);
         if (idx < 0) return (null, null, null);
         var region = norm.Substring(idx, Math.Min(window, norm.Length - idx));
-        var dates = Regex.Matches(region, @"\d{2}/\d{2}/\d{4}")
+        var dates = BillRegex.Matches(region, @"\d{2}/\d{2}/\d{4}")
             .Select(m => ParseDate(m.Value)).Where(d => d is not null).Select(d => d!.Value).ToList();
         if (dates.Count < 2) return (null, null, null);
         var prev = dates[0];
@@ -566,12 +607,15 @@ internal static class BillParsing
     /// </summary>
     internal static (DateTime? Prev, DateTime? Last, DateTime? Next) ReadingDateTriple(string norm)
     {
-        var dates = Regex.Matches(norm, @"\d{2}/\d{2}/\d{4}").Cast<Match>().ToList();
+        var dates = BillRegex.Matches(norm, @"\d{2}/\d{2}/\d{4}").Cast<Match>().Take(200).ToList();
         foreach (var d1 in dates)
         {
             if (ParseDate(d1.Value) is not { } first) continue;
-            var rest = norm.Substring(d1.Index + d1.Length);
-            var m = Regex.Match(rest, @"(\d{2}/\d{2}/\d{4})\s+(\d{1,2})\s+(\d{2}/\d{2}/\d{4})");
+            // janela curta depois da data: varrer o resto inteiro por data era
+            // quadrático num PDF com milhares de datas repetidas
+            var restStart = d1.Index + d1.Length;
+            var rest = norm.Substring(restStart, Math.Min(160, norm.Length - restStart));
+            var m = BillRegex.Match(rest, @"(\d{2}/\d{2}/\d{4})\s+(\d{1,2})\s+(\d{2}/\d{2}/\d{4})");
             if (!m.Success) continue;
             if (ParseDate(m.Groups[1].Value) is not { } second || ParseDate(m.Groups[3].Value) is not { } third) continue;
             if (!int.TryParse(m.Groups[2].Value, out var days)) continue;
@@ -600,7 +644,7 @@ internal static class BillParsing
     internal static int RedLevelNear(string norm, int index, int window = 60)
     {
         var region = norm.Substring(index, Math.Min(window, norm.Length - index));
-        return Regex.IsMatch(region, @"PATAMAR\s*(2|II)|\bP2\b") ? 2 : 1;
+        return BillRegex.IsMatch(region, @"PATAMAR\s*(2|II)|\bP2\b") ? 2 : 1;
     }
 
     // Tarifas ANEEL sem tributos das bandeiras (R$/kWh, valores nov/2026): a cor de uma linha de
@@ -629,7 +673,7 @@ internal static class BillParsing
     internal static (string? Flag, int RedLevel, string? MixedNote) FlagFromAdicionalLines(string norm, string labelPattern)
     {
         var found = new List<(string Flag, int Level)>();
-        foreach (Match m in Regex.Matches(norm, labelPattern + @"\s+(?<nums>(?:[\d\.,]+\s+){1,8}[\d\.,]+)"))
+        foreach (Match m in BillRegex.Matches(norm, labelPattern + @"\s+(?<nums>(?:[\d\.,]+\s+){1,8}[\d\.,]+)"))
         {
             string? flag = null;
             var level = 1;
@@ -664,13 +708,13 @@ internal static class BillParsing
     internal static double? PercentAfter(string norm, string labelPattern, double max)
     {
         // "(0,41%)" — alíquota na descrição da linha (Enel: "0699 PIS/PASEP (0,41%)").
-        var m = Regex.Match(norm, labelPattern + @"\s*\(\s*([\d\.,]+)\s*%?\s*\)");
+        var m = BillRegex.Match(norm, labelPattern + @"\s*\(\s*([\d\.,]+)\s*%?\s*\)");
         if (m.Success && Num(m.Groups[1].Value) is { } v1 && v1 >= 0 && v1 <= max) return v1;
         // "1,27%" — alíquota direta com %.
-        m = Regex.Match(norm, labelPattern + @"\s+([\d\.,]+)\s*%");
+        m = BillRegex.Match(norm, labelPattern + @"\s+([\d\.,]+)\s*%");
         if (m.Success && Num(m.Groups[1].Value) is { } v2 && v2 >= 0 && v2 <= max) return v2;
         // Tabela de tributos: "base alíquota valor".
-        m = Regex.Match(norm, labelPattern + @"\s+(?:R\$\s+)?([\d\.,]+)\s+([\d\.,]+)\s*%?\s+([\d\.,]+)");
+        m = BillRegex.Match(norm, labelPattern + @"\s+(?:R\$\s+)?([\d\.,]+)\s+([\d\.,]+)\s*%?\s+([\d\.,]+)");
         if (m.Success && Num(m.Groups[2].Value) is { } v3 && v3 >= 0 && v3 <= max) return v3;
         return null;
     }
@@ -693,7 +737,7 @@ internal static class BillParsing
     /// </summary>
     internal static (double? Quantity, double? Tariff, double? Icms) ItemRow(string norm, string labelPattern)
     {
-        var m = Regex.Match(norm, labelPattern + @".{0,25}?((?:[\d\.,]+\s+){0,8}[\d\.,]+)");
+        var m = BillRegex.Match(norm, labelPattern + @".{0,25}?((?:[\d\.,]+\s+){0,8}[\d\.,]+)");
         if (!m.Success) return (null, null, null);
         if (NumberRun(m.Groups[1].Value) is not { } nums) return (null, null, null);
         var tariff = nums[^1];
@@ -727,7 +771,7 @@ public static class CemigBillParser
 
         // ----- leituras (dd/mm, sem ano): "DATAS DE LEITURA ... 26/12 25/01 30 24/02" -----
         DateTime? prev = null, last = null, next = null;
-        var dm = Regex.Match(norm, @"DATAS\s+DE\s+LEITURA.*?(\d{2}/\d{2})\s+(\d{2}/\d{2})\s+(\d{1,3})\s+(\d{2}/\d{2})", RegexOptions.Singleline);
+        var dm = BillRegex.Match(norm, @"DATAS\s+DE\s+LEITURA.{0,250}?(\d{2}/\d{2})\s+(\d{2}/\d{2})\s+(\d{1,3})\s+(\d{2}/\d{2})", RegexOptions.Singleline);
         if (dm.Success && reference is { } r)
         {
             last = BillParsing.DateWithoutYear(dm.Groups[2].Value, r);
@@ -749,7 +793,7 @@ public static class CemigBillParser
 
         // ----- tarifa: linha única ou faixas da Tarifa Social (média ponderada por kWh) -----
         double? tariff = null, consumption = null, icms = null;
-        var bands = Regex.Matches(norm, @"ENERGIA\s+(?:ATE\s+\d+|DE\s+\d+\s+A\s+\d+)\s*KWH\s+KWH\s+((?:[\d\.,]+\s+){0,8}[\d\.,]+)");
+        var bands = BillRegex.Matches(norm, @"ENERGIA\s+(?:ATE\s+\d+|DE\s+\d+\s+A\s+\d+)\s*KWH\s+KWH\s+((?:[\d\.,]+\s+){0,8}[\d\.,]+)");
         if (bands.Count > 0)
         {
             double weighted = 0, totalKwh = 0;
@@ -776,7 +820,7 @@ public static class CemigBillParser
         if (consumption is null)
         {
             // "CONSUMO KWH 228" no quadro de informações técnicas.
-            var c = Regex.Match(norm, @"CONSUMO\s+KWH\s+([\d\.,]+)");
+            var c = BillRegex.Match(norm, @"CONSUMO\s+KWH\s+([\d\.,]+)");
             if (c.Success) consumption = BillParsing.Num(c.Groups[1].Value);
         }
 
@@ -793,7 +837,7 @@ public static class CemigBillParser
         var generalIdx = norm.IndexOf("INFORMACOES GERAIS", StringComparison.Ordinal);
         var flagRegion = generalIdx >= 0 ? norm.Substring(generalIdx, Math.Min(500, norm.Length - generalIdx)) : norm;
         var flagBase = generalIdx >= 0 ? generalIdx : 0;
-        foreach (Match fm in Regex.Matches(flagRegion, @"(JAN|FEV|MAR|ABR|MAI|JUN|JUL|AGO|SET|OUT|NOV|DEZ)/(\d{2})\s+(?:BAND\.?|BANDEIRA)\s+(VERDE|AMARELA|VERMELHA)"))
+        foreach (Match fm in BillRegex.Matches(flagRegion, @"(JAN|FEV|MAR|ABR|MAI|JUN|JUL|AGO|SET|OUT|NOV|DEZ)/(\d{2})\s+(?:BAND\.?|BANDEIRA)\s+(VERDE|AMARELA|VERMELHA)"))
         {
             if (BillParsing.FlagCode(fm.Groups[3].Value) is { } code)
                 flagMonths.Add((code, fm.Groups[1].Value + "/" + fm.Groups[2].Value, flagBase + fm.Index));
@@ -819,9 +863,9 @@ public static class CemigBillParser
         else
         {
             // Sem o texto por mês: linha de adicional ou "BANDEIRA ... COR".
-            var add = Regex.Match(norm, @"ADICIONAL\s+(?:DE\s+)?(?:BAND\.?|BANDEIRA)\s+(VERDE|AMARELA|VERMELHA)");
+            var add = BillRegex.Match(norm, @"ADICIONAL\s+(?:DE\s+)?(?:BAND\.?|BANDEIRA)\s+(VERDE|AMARELA|VERMELHA)");
             if (!add.Success)
-                add = Regex.Match(norm, @"BANDEIRA.{0,40}?(VERDE|AMARELA|VERMELHA)", RegexOptions.Singleline);
+                add = BillRegex.Match(norm, @"BANDEIRA.{0,40}?(VERDE|AMARELA|VERMELHA)", RegexOptions.Singleline);
             if (add.Success)
             {
                 activeFlag = BillParsing.FlagCode(add.Groups[1].Value);
@@ -829,7 +873,7 @@ public static class CemigBillParser
             }
         }
         // kWh sob a outra bandeira, quando a linha do adicional traz.
-        var addKwh = Regex.Match(norm, @"ADICIONAL\s+(?:DE\s+)?(?:BAND\.?|BANDEIRA)\s+(AMARELA|VERMELHA)\s+KWH\s+([\d\.,]+)");
+        var addKwh = BillRegex.Match(norm, @"ADICIONAL\s+(?:DE\s+)?(?:BAND\.?|BANDEIRA)\s+(AMARELA|VERMELHA)\s+KWH\s+([\d\.,]+)");
         if (addKwh.Success && BillParsing.Num(addKwh.Groups[2].Value) is { } kwh && kwh > 0)
         {
             mixedKwh = kwh;
@@ -903,9 +947,9 @@ public static class LightBillParser
         // ausente -> null (o rótulo exato ainda não foi confirmado).
         string? activeFlag = null;
         int redLevel = 1;
-        var flagMatch = Regex.Match(norm, @"BANDEIRA.{0,80}?(VERDE|AMARELA|VERMELHA)", RegexOptions.Singleline);
+        var flagMatch = BillRegex.Match(norm, @"BANDEIRA.{0,80}?(VERDE|AMARELA|VERMELHA)", RegexOptions.Singleline);
         if (!flagMatch.Success)
-            flagMatch = Regex.Match(norm, @"ADICIONAL.{0,40}?(VERDE|AMARELA|VERMELHA)", RegexOptions.Singleline);
+            flagMatch = BillRegex.Match(norm, @"ADICIONAL.{0,40}?(VERDE|AMARELA|VERMELHA)", RegexOptions.Singleline);
         if (flagMatch.Success)
         {
             activeFlag = BillParsing.FlagCode(flagMatch.Groups[1].Value);
@@ -951,7 +995,7 @@ public static class EnelBillParser
         var result = new BillImportResult { DistributorId = DistributorId, DistributorName = DistributorName };
 
         // 1) Rodapé SP: "TARIFAS APLICADAS (SEM IMPOSTOS) 0,39603 (TUSD) 0,26046 (TE)".
-        var footer = Regex.Match(norm, @"TARIFAS\s+APLICADAS\s*\(SEM\s+IMPOSTOS\)\s+([\d\.,]+)\s*\(TUSD\)\s+([\d\.,]+)\s*\(TE\)");
+        var footer = BillRegex.Match(norm, @"TARIFAS\s+APLICADAS\s*\(SEM\s+IMPOSTOS\)\s+([\d\.,]+)\s*\(TUSD\)\s+([\d\.,]+)\s*\(TE\)");
         double? tusdValue = footer.Success ? BillParsing.Num(footer.Groups[1].Value) : null;
         double? teValue = footer.Success ? BillParsing.Num(footer.Groups[2].Value) : null;
 
@@ -970,13 +1014,13 @@ public static class EnelBillParser
         // 3) Quantidade (SP): linhas 0605/0601 — só a quantidade interessa (a tarifa da tabela é COM ICMS).
         if (consumption is null)
         {
-            var q = Regex.Match(norm, @"(?:0605\s+)?USO\s+SIST\.?\s+DISTR\s*\(TUSD\)\s+([\d\.,]+)");
-            if (!q.Success) q = Regex.Match(norm, @"(?:0601\s+)?ENERGIA\s*\(TE\)\s+([\d\.,]+)");
+            var q = BillRegex.Match(norm, @"(?:0605\s+)?USO\s+SIST\.?\s+DISTR\s*\(TUSD\)\s+([\d\.,]+)");
+            if (!q.Success) q = BillRegex.Match(norm, @"(?:0601\s+)?ENERGIA\s*\(TE\)\s+([\d\.,]+)");
             if (q.Success) consumption = BillParsing.Num(q.Groups[1].Value);
         }
         if (consumption is null)
         {
-            var c = Regex.Match(norm, @"CONSUMO\s+FATURADO\s*\(?KWH\)?\s+([\d\.,]+)");
+            var c = BillRegex.Match(norm, @"CONSUMO\s+FATURADO\s*\(?KWH\)?\s+([\d\.,]+)");
             if (c.Success) consumption = BillParsing.Num(c.Groups[1].Value);
         }
 
@@ -990,7 +1034,7 @@ public static class EnelBillParser
         int redLevel = 1;
         string? mixedNote = null;
         double? mixedKwh = null;
-        var spFlag = Regex.Match(norm, @"BANDEIRA(?:\(S\))?\s+TARIFARIA(?:\(S\))?\s+APLICADA(?:\(S\))?\s+NO\s+MES\s*:?\s*(VERDE|AMARELA|VERMELHA)");
+        var spFlag = BillRegex.Match(norm, @"BANDEIRA(?:\(S\))?\s+TARIFARIA(?:\(S\))?\s+APLICADA(?:\(S\))?\s+NO\s+MES\s*:?\s*(VERDE|AMARELA|VERMELHA)");
         if (spFlag.Success)
         {
             activeFlag = BillParsing.FlagCode(spFlag.Groups[1].Value);
@@ -1000,7 +1044,7 @@ public static class EnelBillParser
         {
             // CE: "PERIODOS: BAND. TARIF.: VERDE : 24/04 - 30/04 AMARELA : 01/05 - 22/05" — vigente = último período.
             var periods = new List<(string Flag, string Start, string End)>();
-            foreach (Match pm in Regex.Matches(norm, @"(VERDE|AMARELA|VERMELHA)\s*:\s*(\d{2}/\d{2})\s*-\s*(\d{2}/\d{2})"))
+            foreach (Match pm in BillRegex.Matches(norm, @"(VERDE|AMARELA|VERMELHA)\s*:\s*(\d{2}/\d{2})\s*-\s*(\d{2}/\d{2})"))
             {
                 if (BillParsing.FlagCode(pm.Groups[1].Value) is { } code)
                     periods.Add((code, pm.Groups[2].Value, pm.Groups[3].Value));
@@ -1010,7 +1054,7 @@ public static class EnelBillParser
                 var lastPeriod = periods[^1];
                 activeFlag = lastPeriod.Flag;
                 // kWh sob a outra bandeira, quando a linha do adicional traz.
-                var add = Regex.Match(norm, @"ADICIONAL\s+(?:DE\s+)?(?:BAND\.?|BANDEIRA)\s+(AMARELA|VERMELHA)\s+KWH\s+([\d\.,]+)");
+                var add = BillRegex.Match(norm, @"ADICIONAL\s+(?:DE\s+)?(?:BAND\.?|BANDEIRA)\s+(AMARELA|VERMELHA)\s+KWH\s+([\d\.,]+)");
                 if (add.Success && BillParsing.Num(add.Groups[2].Value) is { } kwh && kwh > 0) mixedKwh = kwh;
                 var distinct = periods.Select(p => p.Flag).Distinct().ToList();
                 if (distinct.Count > 1)
@@ -1080,13 +1124,13 @@ public static class NeoenergiaBillParser
         // ("CONSUMO ATIVO(KWH)-TUSD 0,34515000"); a quantidade vem da linha antiga.
         if (tusdValue is null || teValue is null)
         {
-            var block = Regex.Match(norm, @"TARIFAS\s+APLICADAS.*?CONSUMO\s+ATIVO\(KWH\)-TUSD\s+([\d\.,]+)", RegexOptions.Singleline);
-            var blockTe = Regex.Match(norm, @"TARIFAS\s+APLICADAS.*?CONSUMO\s+ATIVO\(KWH\)-TE\s+([\d\.,]+)", RegexOptions.Singleline);
+            var block = BillRegex.Match(norm, @"TARIFAS\s+APLICADAS.{0,2000}?CONSUMO\s+ATIVO\(KWH\)-TUSD\s+([\d\.,]+)", RegexOptions.Singleline);
+            var blockTe = BillRegex.Match(norm, @"TARIFAS\s+APLICADAS.{0,2000}?CONSUMO\s+ATIVO\(KWH\)-TE\s+([\d\.,]+)", RegexOptions.Singleline);
             tusdValue ??= BillParsing.Num(block.Success ? block.Groups[1].Value : null);
             teValue ??= BillParsing.Num(blockTe.Success ? blockTe.Groups[1].Value : null);
             if (consumption is null)
             {
-                var q = Regex.Match(norm, @"CONSUMO\s+ATIVO\(KWH\)-TUSD\s+KWH\s+([\d\.,]+)");
+                var q = BillRegex.Match(norm, @"CONSUMO\s+ATIVO\(KWH\)-TUSD\s+KWH\s+([\d\.,]+)");
                 if (q.Success) consumption = BillParsing.Num(q.Groups[1].Value);
             }
         }
@@ -1105,7 +1149,7 @@ public static class NeoenergiaBillParser
         string? activeFlag = "green";
         int redLevel = 1;
         string? mixedNote = null;
-        var phrase = Regex.Match(norm, @"NA DATA DA LEITURA A BANDEIRA EM VIGOR E A (VERDE|AMARELA|VERMELHA)");
+        var phrase = BillRegex.Match(norm, @"NA DATA DA LEITURA A BANDEIRA EM VIGOR E A (VERDE|AMARELA|VERMELHA)");
         if (phrase.Success && BillParsing.FlagCode(phrase.Groups[1].Value) is { } phraseCode)
         {
             activeFlag = phraseCode;
@@ -1116,7 +1160,7 @@ public static class NeoenergiaBillParser
         // antigo "ACRESCIMO BANDEIRA <COR>" continua valendo para compatibilidade.
         else
         {
-            var flagMatch = Regex.Match(norm, @"(?:ACRESCIMO|ADICIONAL|ACRES\.?)\s+(?:DE\s+)?(?:BAND\.?|BANDEIRA)\s+(VERDE|AMARELA|VERMELHA)");
+            var flagMatch = BillRegex.Match(norm, @"(?:ACRESCIMO|ADICIONAL|ACRES\.?)\s+(?:DE\s+)?(?:BAND\.?|BANDEIRA)\s+(VERDE|AMARELA|VERMELHA)");
             if (flagMatch.Success && BillParsing.FlagCode(flagMatch.Groups[1].Value) is { } flagCode)
             {
                 activeFlag = flagCode;
@@ -1187,7 +1231,7 @@ public static class CopelBillParser
         string? mixedNote = null;
         double? mixedKwh = null;
         var periods = new List<(string Flag, string Start, string End, bool P2)>();
-        foreach (Match pm in Regex.Matches(norm, @"(VERDE|AMARELA|VERMELHA)\s*(P2)?\s*:\s*(\d{2}/\d{2})\s*-\s*(\d{2}/\d{2})"))
+        foreach (Match pm in BillRegex.Matches(norm, @"(VERDE|AMARELA|VERMELHA)\s*(P2)?\s*:\s*(\d{2}/\d{2})\s*-\s*(\d{2}/\d{2})"))
         {
             if (BillParsing.FlagCode(pm.Groups[1].Value) is { } code)
                 periods.Add((code, pm.Groups[3].Value, pm.Groups[4].Value, pm.Groups[2].Value.Length > 0));
@@ -1209,7 +1253,7 @@ public static class CopelBillParser
         else
         {
             // Sem o rodapé de períodos: a linha de adicional diz a bandeira (quando não é verde).
-            var add = Regex.Match(norm, @"ENERGIA\s+CONS\.\s+B\.(VERDE|AMARELA|VERMELHA)(?:\s+P2)?");
+            var add = BillRegex.Match(norm, @"ENERGIA\s+CONS\.\s+B\.(VERDE|AMARELA|VERMELHA)(?:\s+P2)?");
             if (add.Success)
             {
                 activeFlag = BillParsing.FlagCode(add.Groups[1].Value);
@@ -1217,7 +1261,7 @@ public static class CopelBillParser
             }
         }
         // kWh sob a outra bandeira, quando a linha do adicional traz (mesmo padrão da Enel CE).
-        var addKwh = Regex.Match(norm, @"ENERGIA\s+CONS\.\s+B\.(?:VERDE|AMARELA|VERMELHA)(?:\s+P2)?\s+KWH\s+([\d\.,]+)");
+        var addKwh = BillRegex.Match(norm, @"ENERGIA\s+CONS\.\s+B\.(?:VERDE|AMARELA|VERMELHA)(?:\s+P2)?\s+KWH\s+([\d\.,]+)");
         if (addKwh.Success && BillParsing.Num(addKwh.Groups[1].Value) is { } kwh && kwh > 0)
         {
             mixedKwh = kwh;
@@ -1273,7 +1317,7 @@ public static class CpflPaulistaBillParser
         // Linha 0605: "0605 ENERGIA ATIVA FORNECIDA - TUSD 08/2026 228 KWH 0,50821239 115,87 115,87
         // 18,00 20,86 ..." (mês ref., quant., tarifa com trib., valor, base ICMS, alíq. ICMS, ICMS...).
         // A tarifa da tabela é COM tributos — só a quantidade e a alíquota interessam aqui.
-        var tusdRow = Regex.Match(norm,
+        var tusdRow = BillRegex.Match(norm,
             @"0605\s+ENERGIA\s+ATIVA\s+FORNECIDA\s*-\s*TUSD\s+\S+\s+([\d\.,]+)\s+KWH\s+([\d\.,]+)\s+([\d\.,]+)\s+([\d\.,]+)\s+([\d\.,]+)\s+([\d\.,]+)");
         double? consumption = tusdRow.Success ? BillParsing.Num(tusdRow.Groups[1].Value) : null;
         double? icms = null;
@@ -1284,7 +1328,7 @@ public static class CpflPaulistaBillParser
         }
         if (consumption is null)
         {
-            var q = Regex.Match(norm, @"0601\s+ENERGIA\s+ATIVA\s+FORNECIDA\s*-\s*TE\s+\S+\s+([\d\.,]+)\s+KWH");
+            var q = BillRegex.Match(norm, @"0601\s+ENERGIA\s+ATIVA\s+FORNECIDA\s*-\s*TE\s+\S+\s+([\d\.,]+)\s+KWH");
             if (q.Success) consumption = BillParsing.Num(q.Groups[1].Value);
         }
 
@@ -1294,8 +1338,8 @@ public static class CpflPaulistaBillParser
         if (consumoIdx >= 0)
         {
             var region = norm.Substring(consumoIdx, Math.Min(200, norm.Length - consumoIdx));
-            tusdValue = BillParsing.Num(Regex.Match(region, @"TUSD\s+([\d\.,]+)").Groups[1].Value);
-            teValue = BillParsing.Num(Regex.Match(region, @"\bTE\s+([\d\.,]+)").Groups[1].Value);
+            tusdValue = BillParsing.Num(BillRegex.Match(region, @"TUSD\s+([\d\.,]+)").Groups[1].Value);
+            teValue = BillParsing.Num(BillRegex.Match(region, @"\bTE\s+([\d\.,]+)").Groups[1].Value);
         }
 
         // PIS/COFINS em % no cabeçalho das colunas ("PIS 1,22% COFINS 5,64%").
@@ -1307,7 +1351,7 @@ public static class CpflPaulistaBillParser
         int redLevel = 1;
         string? mixedNote = null;
         var days = new List<(string Flag, int Days, bool P2)>();
-        foreach (Match dm in Regex.Matches(norm, @"(VERDE|AMARELA|VERMELHA)\s*(P[12])?\s+(\d+)\s+DIAS"))
+        foreach (Match dm in BillRegex.Matches(norm, @"(VERDE|AMARELA|VERMELHA)\s*(P[12])?\s+(\d+)\s+DIAS"))
         {
             if (BillParsing.FlagCode(dm.Groups[1].Value) is { } code
                 && int.TryParse(dm.Groups[3].Value, out var d))
@@ -1330,7 +1374,7 @@ public static class CpflPaulistaBillParser
         else
         {
             // Sem o bloco de dias: a linha de adicional diz a bandeira (quando não é verde).
-            var add = Regex.Match(norm, @"ADICIONAL\s+DE\s+BANDEIRA\s+(VERDE|AMARELA|VERMELHA)");
+            var add = BillRegex.Match(norm, @"ADICIONAL\s+DE\s+BANDEIRA\s+(VERDE|AMARELA|VERMELHA)");
             if (add.Success)
             {
                 activeFlag = BillParsing.FlagCode(add.Groups[1].Value);
@@ -1341,14 +1385,14 @@ public static class CpflPaulistaBillParser
         // Datas: próxima leitura no cabeçalho ("LEITURA PROXIMO MES dd/mm/aaaa"); anterior e atual
         // na tabela do medidor ("LEITURA ANTERIOR dd/mm/aaaa ... LEITURA ATUAL dd/mm/aaaa").
         DateTime? prev = null, last = null, next = null;
-        var meter = Regex.Match(norm, @"LEITURA\s+ANTERIOR\s+(\d{2}/\d{2}/\d{4}).{0,120}?LEITURA\s+ATUAL\s+(\d{2}/\d{2}/\d{4})", RegexOptions.Singleline);
+        var meter = BillRegex.Match(norm, @"LEITURA\s+ANTERIOR\s+(\d{2}/\d{2}/\d{4}).{0,120}?LEITURA\s+ATUAL\s+(\d{2}/\d{2}/\d{4})", RegexOptions.Singleline);
         if (meter.Success)
         {
             prev = BillParsing.ParseDate(meter.Groups[1].Value);
             last = BillParsing.ParseDate(meter.Groups[2].Value);
             if (last is not null && prev is not null && last <= prev) { prev = null; last = null; }
         }
-        var nextMatch = Regex.Match(norm, @"LEITURA\s+PROXIMO\s+MES\s+(\d{2}/\d{2}/\d{4})");
+        var nextMatch = BillRegex.Match(norm, @"LEITURA\s+PROXIMO\s+MES\s+(\d{2}/\d{2}/\d{4})");
         if (nextMatch.Success) next = BillParsing.ParseDate(nextMatch.Groups[1].Value);
         if (prev is null || last is null)
         {
@@ -1415,7 +1459,7 @@ public static class CelescBillParser
         {
             double quantity = 0, weightedIcms = 0, weightedKwh = 0;
             double? tariff = null;
-            foreach (Match m in Regex.Matches(norm, labelPattern + @"\s+KWH\s+((?:[\d\.,]+\s+){0,8}[\d\.,]+)"))
+            foreach (Match m in BillRegex.Matches(norm, labelPattern + @"\s+KWH\s+((?:[\d\.,]+\s+){0,8}[\d\.,]+)"))
             {
                 if (BillParsing.NumberRun(m.Groups[1].Value) is not { } nums || nums.Count == 0) continue;
                 quantity += nums[0];
@@ -1445,7 +1489,7 @@ public static class CelescBillParser
         // Bandeira: linhas "(75) BAND AMARELA" / "(2U) BAND. VERMELHA" com a tarifa ANEEL (último
         // número da linha). Uma só cor = bandeira ativa; duas cores = ciclo misto, fica para confirmar.
         var flagLines = new List<(string Flag, double Rate)>();
-        foreach (Match fm in Regex.Matches(norm, @"(?:BAND\.?|BANDEIRA)\s+(AMARELA|VERMELHA)\s+KWH\s+((?:[\d\.,]+\s+){0,7}[\d\.,]+)"))
+        foreach (Match fm in BillRegex.Matches(norm, @"(?:BAND\.?|BANDEIRA)\s+(AMARELA|VERMELHA)\s+KWH\s+((?:[\d\.,]+\s+){0,7}[\d\.,]+)"))
         {
             if (BillParsing.FlagCode(fm.Groups[1].Value) is not { } code) continue;
             if (BillParsing.NumberRun(fm.Groups[2].Value) is not { } nums || nums.Count == 0) continue;
@@ -1465,7 +1509,7 @@ public static class CelescBillParser
             // Ciclo misto: a ordem do bloco "Etapa" não é cronológica, então a bandeira do último dia
             // não é determinável — fica null para confirmar na revisão, com os dias de cada bandeira.
             var etapas = new List<(string Flag, int Days)>();
-            foreach (Match em in Regex.Matches(norm, @"(VERDE|AMARELA|VERMELHA)(?:\s*-\s*PATAMAR\s*[12])?\s+R\$\s*([\d\.,]+)\s+(\d+)"))
+            foreach (Match em in BillRegex.Matches(norm, @"(VERDE|AMARELA|VERMELHA)(?:\s*-\s*PATAMAR\s*[12])?\s+R\$\s*([\d\.,]+)\s+(\d+)"))
             {
                 if (BillParsing.FlagCode(em.Groups[1].Value) is { } code && int.TryParse(em.Groups[3].Value, out var d))
                     etapas.Add((code, d));
@@ -1534,7 +1578,7 @@ public static class RgeBillParser
         // se fosse o primeiro número; o mês e o KWH são consumidos explicitamente aqui.
         (double? Quantity, double? Tariff, double? Icms) Row(string labelPattern)
         {
-            var m = Regex.Match(norm, labelPattern + @"(?:\s+\S{1,10})?\s+KWH\s+((?:[\d\.,]+\s+){0,8}[\d\.,]+)");
+            var m = BillRegex.Match(norm, labelPattern + @"(?:\s+\S{1,10})?\s+KWH\s+((?:[\d\.,]+\s+){0,8}[\d\.,]+)");
             if (!m.Success) return (null, null, null);
             if (BillParsing.NumberRun(m.Groups[1].Value) is not { } nums || nums.Count == 0) return (null, null, null);
             double? tariff = nums.Count >= 2 ? nums[1] : null;
@@ -1563,7 +1607,7 @@ public static class RgeBillParser
         int redLevel = 1;
         string? mixedNote = null;
         var days = new List<(string Flag, int Days, bool P2)>();
-        foreach (Match dm in Regex.Matches(norm, @"(VERDE|AMARELA|VERMELHA)\s*(P[12])?\s+(\d+)\s+DIAS"))
+        foreach (Match dm in BillRegex.Matches(norm, @"(VERDE|AMARELA|VERMELHA)\s*(P[12])?\s+(\d+)\s+DIAS"))
         {
             if (BillParsing.FlagCode(dm.Groups[1].Value) is { } code
                 && int.TryParse(dm.Groups[3].Value, out var d))
@@ -1585,9 +1629,9 @@ public static class RgeBillParser
         }
         else
         {
-            var add = Regex.Match(norm, @"ADICIONAL\s+(?:DE\s+)?(?:BAND\.?|BANDEIRA)\s+(VERDE|AMARELA|VERMELHA)");
+            var add = BillRegex.Match(norm, @"ADICIONAL\s+(?:DE\s+)?(?:BAND\.?|BANDEIRA)\s+(VERDE|AMARELA|VERMELHA)");
             if (!add.Success)
-                add = Regex.Match(norm, @"ADICIONAL\s+D\s+SIST\s+BAND\s+(VERDE|AMARELA|VERMELHA)");
+                add = BillRegex.Match(norm, @"ADICIONAL\s+D\s+SIST\s+BAND\s+(VERDE|AMARELA|VERMELHA)");
             if (add.Success)
             {
                 activeFlag = BillParsing.FlagCode(add.Groups[1].Value);
@@ -1604,7 +1648,7 @@ public static class RgeBillParser
         // próxima leitura vem em linha própria ("PROXIMA LEITURA dd/mm/aaaa"). A ordem é conferida
         // pela conta (atual − anterior = dias); datas soltas (vencimento etc.) não fecham a conta.
         DateTime? prev = null, last = null, next = null;
-        var allDates = Regex.Matches(norm, @"\d{2}/\d{2}/\d{4}").Cast<Match>().ToList();
+        var allDates = BillRegex.Matches(norm, @"\d{2}/\d{2}/\d{4}").Cast<Match>().Take(1000).ToList();
         for (var i = 0; i + 1 < allDates.Count; i++)
         {
             if (BillParsing.ParseDate(allDates[i].Value) is not { } d1
@@ -1612,11 +1656,11 @@ public static class RgeBillParser
             var afterStart = allDates[i + 1].Index + allDates[i + 1].Length;
             var after = norm.Substring(afterStart, Math.Min(40, norm.Length - afterStart));
             // O nº de dias é um número solto (não o dia de uma data: sem "/" ao lado).
-            var daysMatch = Regex.Match(after, @"(?<!/)\b(\d{1,2})\b(?!/)");
+            var daysMatch = BillRegex.Match(after, @"(?<!/)\b(\d{1,2})\b(?!/)");
             if (!daysMatch.Success || !int.TryParse(daysMatch.Groups[1].Value, out var cycleDays)) continue;
             if ((d1 - d2).Days == cycleDays) { last = d1; prev = d2; break; }
         }
-        var nextMatch = Regex.Match(norm, @"PROXIMA\s+LEITURA\s+(\d{2}/\d{2}/\d{4})");
+        var nextMatch = BillRegex.Match(norm, @"PROXIMA\s+LEITURA\s+(\d{2}/\d{2}/\d{4})");
         if (nextMatch.Success) next = BillParsing.ParseDate(nextMatch.Groups[1].Value);
         if (prev is null || last is null)
         {
@@ -1673,7 +1717,7 @@ public static class CpflPiratiningaBillParser
         // PIS, COFINS) — a mesma ordem da RGE.
         (double? Quantity, double? Tariff, double? Icms) Row(string labelPattern)
         {
-            var m = Regex.Match(norm, labelPattern + @"(?:\s+\S{1,10})?\s+KWH\s+((?:[\d\.,]+\s+){0,8}[\d\.,]+)");
+            var m = BillRegex.Match(norm, labelPattern + @"(?:\s+\S{1,10})?\s+KWH\s+((?:[\d\.,]+\s+){0,8}[\d\.,]+)");
             if (!m.Success) return (null, null, null);
             if (BillParsing.NumberRun(m.Groups[1].Value) is not { } nums || nums.Count == 0) return (null, null, null);
             double? tariff = nums.Count >= 2 ? nums[1] : null;
@@ -1701,7 +1745,7 @@ public static class CpflPiratiningaBillParser
         int redLevel = 1;
         string? mixedNote = null;
         var flagColors = new List<string>();
-        foreach (Match fm in Regex.Matches(norm, @"ADICIONAL\s+(?:DE\s+)?(?:BAND\.?|BANDEIRA)\s+(VERDE|AMARELA|VERMELHA)"))
+        foreach (Match fm in BillRegex.Matches(norm, @"ADICIONAL\s+(?:DE\s+)?(?:BAND\.?|BANDEIRA)\s+(VERDE|AMARELA|VERMELHA)"))
         {
             if (BillParsing.FlagCode(fm.Groups[1].Value) is { } code && !flagColors.Contains(code))
                 flagColors.Add(code);
@@ -1725,18 +1769,18 @@ public static class CpflPiratiningaBillParser
         // próxima leitura vem em linha própria ("PROXIMA LEITURA dd/mm/aaaa"). A ordem é conferida
         // pela conta (atual − anterior = dias); datas soltas não fecham a conta.
         DateTime? prev = null, last = null, next = null;
-        var allDates = Regex.Matches(norm, @"\d{2}/\d{2}/\d{4}").Cast<Match>().ToList();
+        var allDates = BillRegex.Matches(norm, @"\d{2}/\d{2}/\d{4}").Cast<Match>().Take(1000).ToList();
         for (var i = 0; i + 1 < allDates.Count; i++)
         {
             if (BillParsing.ParseDate(allDates[i].Value) is not { } d1
                 || BillParsing.ParseDate(allDates[i + 1].Value) is not { } d2) continue;
             var afterStart = allDates[i + 1].Index + allDates[i + 1].Length;
             var after = norm.Substring(afterStart, Math.Min(40, norm.Length - afterStart));
-            var daysMatch = Regex.Match(after, @"(?<!/)\b(\d{1,2})\b(?!/)");
+            var daysMatch = BillRegex.Match(after, @"(?<!/)\b(\d{1,2})\b(?!/)");
             if (!daysMatch.Success || !int.TryParse(daysMatch.Groups[1].Value, out var cycleDays)) continue;
             if ((d1 - d2).Days == cycleDays) { last = d1; prev = d2; break; }
         }
-        var nextMatch = Regex.Match(norm, @"PROXIMA\s+LEITURA\s+(\d{2}/\d{2}/\d{4})");
+        var nextMatch = BillRegex.Match(norm, @"PROXIMA\s+LEITURA\s+(\d{2}/\d{2}/\d{4})");
         if (nextMatch.Success) next = BillParsing.ParseDate(nextMatch.Groups[1].Value);
         if (prev is null || last is null)
         {
@@ -1795,7 +1839,7 @@ public static class EquatorialBillParser
         // Celesc). O ICMS da linha (só no formato de GO) é o da primeira faixa que trouxer.
         double? tariff = null, icms = null;
         double totalKwh = 0, weightedTariff = 0;
-        foreach (Match row in Regex.Matches(norm, @"CONSUMO\s*(?:\(?KWH\)?(?:\s+KWH)?|KWH\s+ATE\s+\d+|ATE\s+\d+\s*KWH)\s+((?:[\d\.,]+%?\s+){0,7}[\d\.,]+%?)"))
+        foreach (Match row in BillRegex.Matches(norm, @"CONSUMO\s*(?:\(?KWH\)?(?:\s+KWH)?|KWH\s+ATE\s+\d+|ATE\s+\d+\s*KWH)\s+((?:[\d\.,]+%?\s+){0,7}[\d\.,]+%?)"))
         {
             var tokens = row.Groups[1].Value.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
             var values = new List<double>();
@@ -1844,7 +1888,7 @@ public static class EquatorialBillParser
         int redLevel = 1;
         string? mixedNote = null;
         var periods = new List<(string Flag, string Start, string End)>();
-        foreach (Match pm in Regex.Matches(norm, @"(VERDE|AMARELA|VERMELHA)\s*:\s*(\d{2}/\d{2})\s*-\s*(\d{2}/\d{2})"))
+        foreach (Match pm in BillRegex.Matches(norm, @"(VERDE|AMARELA|VERMELHA)\s*:\s*(\d{2}/\d{2})\s*-\s*(\d{2}/\d{2})"))
         {
             if (BillParsing.FlagCode(pm.Groups[1].Value) is { } code)
                 periods.Add((code, pm.Groups[2].Value, pm.Groups[3].Value));
@@ -1863,13 +1907,13 @@ public static class EquatorialBillParser
         }
         else
         {
-            var add = Regex.Match(norm, @"(?:ADC|ADICIONAL)\s+(?:DA\s+)?(?:BAND\.?|BANDEIRA)\s+(VERDE|AMARELA|VERMELHA)");
+            var add = BillRegex.Match(norm, @"(?:ADC|ADICIONAL)\s+(?:DA\s+)?(?:BAND\.?|BANDEIRA)\s+(VERDE|AMARELA|VERMELHA)");
             if (add.Success)
             {
                 activeFlag = BillParsing.FlagCode(add.Groups[1].Value);
                 redLevel = BillParsing.RedLevelNear(norm, add.Index + add.Length);
             }
-            else if (Regex.IsMatch(norm, @"(?:ADC|ADICIONAL)\s+(?:DA\s+)?(?:BAND\.?|BANDEIRA)\b"))
+            else if (BillRegex.IsMatch(norm, @"(?:ADC|ADICIONAL)\s+(?:DA\s+)?(?:BAND\.?|BANDEIRA)\b"))
             {
                 // Linha de adicional sem a cor: há adicional (não é verde), mas a cor não dá para
                 // saber — fica null para confirmar na revisão.
@@ -1934,7 +1978,7 @@ public static class CeaSerieUParser
 
         // Linha "CONSUMO <kWh> KWH A <tarifa> / <tarifa>": TUSD e TE separados (nesta ordem).
         double? tariff = null, consumption = null, tusd = null, te = null;
-        var m = Regex.Match(norm, @"CONSUMO\s+([\d\.,]+)\s+KWH\s+A\s+([\d\.,]+)\s*/\s*([\d\.,]+)");
+        var m = BillRegex.Match(norm, @"CONSUMO\s+([\d\.,]+)\s+KWH\s+A\s+([\d\.,]+)\s*/\s*([\d\.,]+)");
         if (m.Success
             && BillParsing.Num(m.Groups[1].Value) is { } qty
             && BillParsing.Num(m.Groups[2].Value) is { } t1
@@ -2009,12 +2053,12 @@ public static class EnergisaBillParser
     {
         var norm = DistributorRegistry.Normalize(text);
         // As datas da PB/AC podem vir com a hora grudada ("29/08/2024 00:00:00") — tirar os horários.
-        norm = Regex.Replace(norm, @"\s*\d{2}:\d{2}:\d{2}", "");
+        norm = BillRegex.Replace(norm, @"\s*\d{2}:\d{2}:\d{2}", "");
         var result = new BillImportResult { DistributorId = distributorId, DistributorName = distributorName };
 
         // Linha de consumo única ou faixas da Tarifa Social (soma os kWh; tarifa = média ponderada).
         double? tariff = null, consumption = null, icms = null;
-        var plain = Regex.Match(norm, @"CONSUMO\s+EM\s+KWH(?:\s+KWH)?\s+((?:[\d\.,]+\s+){0,7}[\d\.,]+)");
+        var plain = BillRegex.Match(norm, @"CONSUMO\s+EM\s+KWH(?:\s+KWH)?\s+((?:[\d\.,]+\s+){0,7}[\d\.,]+)");
         if (plain.Success && BillParsing.NumberRun(plain.Groups[1].Value) is { } nums && nums.Count >= 2)
         {
             (consumption, tariff, icms) = ConsumptionNumbers(nums);
@@ -2022,7 +2066,7 @@ public static class EnergisaBillParser
         else
         {
             double weighted = 0, totalKwh = 0;
-            foreach (Match b in Regex.Matches(norm, @"CONSUMO\s+(?:ATE\s+\d+\s*KWH|-\s*\d+\s+A\s*\d+\s*KWH|ACIMA\s+DE\s+\d+\s*KWH)-BR\s+KWH\s+((?:[\d\.,]+\s+){0,7}[\d\.,]+)"))
+            foreach (Match b in BillRegex.Matches(norm, @"CONSUMO\s+(?:ATE\s+\d+\s*KWH|-\s*\d+\s+A\s*\d+\s*KWH|ACIMA\s+DE\s+\d+\s*KWH)-BR\s+KWH\s+((?:[\d\.,]+\s+){0,7}[\d\.,]+)"))
             {
                 if (BillParsing.NumberRun(b.Groups[1].Value) is not { } bnums || bnums.Count < 2) continue;
                 var (_, bandTariff, bandIcms) = ConsumptionNumbers(bnums);
@@ -2041,10 +2085,10 @@ public static class EnergisaBillParser
         // Custo de disponibilidade: sem linha de consumo, o kWh faturado é o mínimo da fase.
         if (consumption is null)
         {
-            var disp = Regex.Match(norm, @"CUSTO\s+DE\s+DISPONIBILIDADE\s+((?:[\d\.,]+\s+){0,5}[\d\.,]+)");
+            var disp = BillRegex.Match(norm, @"CUSTO\s+DE\s+DISPONIBILIDADE\s+((?:[\d\.,]+\s+){0,5}[\d\.,]+)");
             if (disp.Success && BillParsing.NumberRun(disp.Groups[1].Value) is { } dnums && dnums.Count >= 4)
             {
-                var phase = Regex.Match(norm, @"LIGACAO:?\s*(MONOFASICO|BIFASICO|TRIFASICO)");
+                var phase = BillRegex.Match(norm, @"LIGACAO:?\s*(MONOFASICO|BIFASICO|TRIFASICO)");
                 consumption = phase.Success ? phase.Groups[1].Value switch
                 {
                     "MONOFASICO" => 30,
@@ -2067,7 +2111,7 @@ public static class EnergisaBillParser
         int redLevel = 1;
         string? mixedNote = null;
         var flagColors = new List<string>();
-        foreach (Match fm in Regex.Matches(norm, @"ADIC\.\s*B\.\s+(AMARELA|VERMELHA)"))
+        foreach (Match fm in BillRegex.Matches(norm, @"ADIC\.\s*B\.\s+(AMARELA|VERMELHA)"))
         {
             if (BillParsing.FlagCode(fm.Groups[1].Value) is { } code && !flagColors.Contains(code))
                 flagColors.Add(code);
@@ -2158,7 +2202,7 @@ public static class AmbarBillParser
 
         // Linhas "CONSUMO <kWh> KWH A <tarifa com trib.> <tarifa sem impostos> <valor>".
         double totalKwh = 0, totalValueNoTax = 0;
-        foreach (Match m in Regex.Matches(norm, @"CONSUMO\s+([\d\.,]+)\s+KWH\s+A\s+([\d\.,]+)\s+([\d\.,]+)\s+([\d\.,]+)"))
+        foreach (Match m in BillRegex.Matches(norm, @"CONSUMO\s+([\d\.,]+)\s+KWH\s+A\s+([\d\.,]+)\s+([\d\.,]+)\s+([\d\.,]+)"))
         {
             var kwh = BillParsing.Num(m.Groups[1].Value);
             var withTax = BillParsing.Num(m.Groups[2].Value);
@@ -2176,7 +2220,7 @@ public static class AmbarBillParser
             // Linhas "ADICIONAL BANDEIRA <COR> [- <valor>]": informativas — entram subtraindo,
             // para tirar a bandeira embutida da tarifa (não somam no total a pagar).
             double totalAdicional = 0;
-            foreach (Match m in Regex.Matches(norm, @"ADICIONAL\s+BANDEIRA\s+(?:VERDE|AMARELA|VERMELHA)(?:\s+PATAMAR\s*[12I]+)?\s*-\s*([\d\.,]+)"))
+            foreach (Match m in BillRegex.Matches(norm, @"ADICIONAL\s+BANDEIRA\s+(?:VERDE|AMARELA|VERMELHA)(?:\s+PATAMAR\s*[12I]+)?\s*-\s*([\d\.,]+)"))
                 if (BillParsing.Num(m.Groups[1].Value) is { } v) totalAdicional += v;
             tariff = (totalValueNoTax - totalAdicional) / totalKwh;
             // Adicional maior que o valor (linha duplicada na extração, por exemplo) daria tarifa
@@ -2198,7 +2242,7 @@ public static class AmbarBillParser
         int redLevel = 1;
         string? mixedNote = null;
         var tableRows = new List<(string Flag, int Level)>();
-        foreach (Match m in Regex.Matches(norm, @"\b\d{2}/\d{4}\s+(VERDE|AMARELA|VERMELHA)(?:\s+PATAMAR\s*(I|II|1|2))?\s+[\d\.,]+"))
+        foreach (Match m in BillRegex.Matches(norm, @"\b\d{2}/\d{4}\s+(VERDE|AMARELA|VERMELHA)(?:\s+PATAMAR\s*(I|II|1|2))?\s+[\d\.,]+"))
         {
             if (BillParsing.FlagCode(m.Groups[1].Value) is not { } code) continue;
             var level = m.Groups[2].Value is "II" or "2" ? 2 : 1;
@@ -2211,7 +2255,7 @@ public static class AmbarBillParser
         else
         {
             var colors = new List<(string Flag, int Level)>();
-            foreach (Match m in Regex.Matches(norm, @"ADICIONAL\s+BANDEIRA\s+(VERDE|AMARELA|VERMELHA)(?:\s+PATAMAR\s*(I|II|1|2))?"))
+            foreach (Match m in BillRegex.Matches(norm, @"ADICIONAL\s+BANDEIRA\s+(VERDE|AMARELA|VERMELHA)(?:\s+PATAMAR\s*(I|II|1|2))?"))
             {
                 if (BillParsing.FlagCode(m.Groups[1].Value) is not { } code) continue;
                 var level = m.Groups[2].Value is "II" or "2" ? 2 : 1;
@@ -2238,7 +2282,7 @@ public static class AmbarBillParser
         // anterior | atual | próxima); fallback para o bloco "DATAS DA LEITURA".
         DateTime? LabeledDate(string label)
         {
-            var m = Regex.Match(norm, label + @"\s*:?\s*(\d{2}/\d{2}/\d{4})");
+            var m = BillRegex.Match(norm, label + @"\s*:?\s*(\d{2}/\d{2}/\d{4})");
             return m.Success ? BillParsing.ParseDate(m.Groups[1].Value) : null;
         }
         var prev = LabeledDate(@"LEITURA ANTERIOR");
@@ -2361,7 +2405,7 @@ public static class ElfsmBillParser
         // logo depois do rótulo é obrigatório — sem ele, a linha do medidor ("ENERGIA ATIVA
         // CONSUMO 5237441 14956 ...") casaria e a tarifa viria errada.
         double? quantity = null, tariff = null, icms = null;
-        var row = Regex.Match(norm, @"CONSUMO\s+KWH\s+((?:[\d\.,]+\s+){0,8}[\d\.,]+)");
+        var row = BillRegex.Match(norm, @"CONSUMO\s+KWH\s+((?:[\d\.,]+\s+){0,8}[\d\.,]+)");
         if (row.Success && BillParsing.NumberRun(row.Groups[1].Value) is { } nums && nums.Count >= 2)
         {
             quantity = nums[0];
@@ -2384,7 +2428,7 @@ public static class ElfsmBillParser
         {
             var region = norm.Substring(flagIdx, Math.Min(400, norm.Length - flagIdx));
             var months = new List<(string Flag, int Level)>();
-            foreach (Match m in Regex.Matches(region, @"[A-Z]{3}/\d{4}\s+(VERDE|AMARELA|VERMELHA)(?:\s*-\s*PATAMAR\s*([12]))?"))
+            foreach (Match m in BillRegex.Matches(region, @"[A-Z]{3}/\d{4}\s+(VERDE|AMARELA|VERMELHA)(?:\s*-\s*PATAMAR\s*([12]))?"))
             {
                 if (BillParsing.FlagCode(m.Groups[1].Value) is not { } code) continue;
                 var level = m.Groups[2].Success && int.TryParse(m.Groups[2].Value, out var lv) ? lv : 1;
@@ -2396,7 +2440,7 @@ public static class ElfsmBillParser
         // Datas com rótulos explícitos, ordem atual | anterior | dias | próxima prevista.
         DateTime? LabeledDate(string label)
         {
-            var m = Regex.Match(norm, label + @"\s*:?\s*(\d{2}/\d{2}/\d{4})");
+            var m = BillRegex.Match(norm, label + @"\s*:?\s*(\d{2}/\d{2}/\d{4})");
             return m.Success ? BillParsing.ParseDate(m.Groups[1].Value) : null;
         }
         var last = LabeledDate(@"ATUAL");
@@ -2542,7 +2586,7 @@ public static class RsMunicipaisBillParser
         var redLevel = 1;
         string? mixedNote = null;
         {
-            var phrase = Regex.Match(norm, @"ESTA EM VIGOR A BANDEIRA TARIFARIA\s+(VERDE|AMARELA|VERMELHA)(?:\s+PATAMAR\s*([12]))?");
+            var phrase = BillRegex.Match(norm, @"ESTA EM VIGOR A BANDEIRA TARIFARIA\s+(VERDE|AMARELA|VERMELHA)(?:\s+PATAMAR\s*([12]))?");
             if (phrase.Success && BillParsing.FlagCode(phrase.Groups[1].Value) is { } phraseCode)
             {
                 activeFlag = phraseCode;

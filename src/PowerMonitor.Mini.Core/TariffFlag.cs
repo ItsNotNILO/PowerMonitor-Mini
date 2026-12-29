@@ -1,8 +1,8 @@
 namespace PowerMonitor.Mini.Core;
 
 /// <summary>
-/// Estado visual das bandeirinhas tarifárias da tela Agora (esboço aprovado por
-/// Danilo em 27/12/2026): verde, amarela e vermelha discretas no canto do cartão
+/// Estado visual das bandeirinhas tarifárias da tela Agora: verde, amarela e
+/// vermelha discretas no canto do cartão
 /// de potência, só a vigente acesa; a vermelha carrega ¹ ou ² conforme o patamar.
 /// A fonte única é a conta salva na tela Conta (PDF importado ou escolha manual) —
 /// este mapeamento só traduz o id salvo para o que a tela acende, sem estado paralelo.
@@ -10,7 +10,8 @@ namespace PowerMonitor.Mini.Core;
 /// bandeira verde faria o custo parecer menor do que é.
 /// </summary>
 public sealed record TariffFlagState(
-    bool IsConfigured, string ActiveKey, int RedLevel, string DisplayName, double SurchargeRsKwh)
+    bool IsConfigured, string ActiveKey, int RedLevel, string DisplayName, double SurchargeRsKwh,
+    bool IsUnknownFlag = false)
 {
     // Acréscimos ANEEL em R$/kWh sem tributos — mesmos valores padrão do
     // AppSettings do PowerMonitor (YellowFlagRsKwh/RedFlag1RsKwh/RedFlag2RsKwh);
@@ -29,7 +30,9 @@ public sealed record TariffFlagState(
             "yellow" => new TariffFlagState(true, "yellow", 1, "Amarela", YellowSurchargeRsKwh),
             "red1" => new TariffFlagState(true, "red", 1, "Vermelha patamar 1", Red1SurchargeRsKwh),
             "red2" => new TariffFlagState(true, "red", 2, "Vermelha patamar 2", Red2SurchargeRsKwh),
-            _ => new TariffFlagState(false, "", 1, "Não configurada", 0),
+            // bandeira desconhecida/corrompida com tarifa salva: NÃO é verde.
+            // A tela avisa e não cobra custo como se fosse verde em silêncio.
+            _ => new TariffFlagState(false, "", 1, "Desconhecida", 0, IsUnknownFlag: true),
         };
     }
 
@@ -39,5 +42,7 @@ public sealed record TariffFlagState(
     /// <summary>Texto para leitor de tela: qual bandeira está vigente (ou nenhuma).</summary>
     public string AccessibilityText => IsConfigured
         ? $"Bandeira tarifária vigente: {DisplayName.ToLowerInvariant()}. Toque para ver o acréscimo e abrir a tela Conta."
-        : "Bandeira tarifária não configurada. Toque para configurar na tela Conta.";
+        : IsUnknownFlag
+            ? "Bandeira tarifária desconhecida na conta salva. Toque para conferir na tela Conta."
+            : "Bandeira tarifária não configurada. Toque para configurar na tela Conta.";
 }

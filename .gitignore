@@ -10,6 +10,7 @@ dist/
 *.aab
 # interno do mantenedor (não vai ao repositório público)
 PUBLICAR.md
+src/PowerMonitor.Mini.Android/TestRecorder.cs
 # ambiente
 .vs/
 *.user

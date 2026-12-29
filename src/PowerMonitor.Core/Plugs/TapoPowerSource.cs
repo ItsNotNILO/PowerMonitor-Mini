@@ -100,11 +100,23 @@ public sealed class KlapCipher
 /// <summary>
 /// Lê a potência de uma tomada TP-Link Tapo com medição de energia (P110, P115) pela rede local, sem nuvem.
 /// A TP-Link não tem API oficial nem token: a tomada autentica com o e-mail e a senha da conta TP-Link do app Tapo.
-/// Firmware novo usa o protocolo KLAP; firmware antigo usa o securePassthrough (RSA + AES). O programa descobre sozinho qual.
+/// Firmware novo usa o protocolo KLAP. O protocolo antigo (securePassthrough, RSA + AES)
+/// NÃO é tentado sozinho: nele quem responde no IP escolhe a chave da sessão e recebe a
+/// senha recuperável — só com permissão explícita por tomada (auditoria 0.1.6, A1).
 /// </summary>
 public sealed class TapoPowerSource : IPowerSource, IPowerSourceDiagnostics
 {
-    private static readonly HttpClient Http = new(new HttpClientHandler { UseCookies = false }) { Timeout = TimeSpan.FromSeconds(4) };
+    // Redirect desligado (A2) e teto de buffer: respondente no IP local não desvia
+    // o login para a internet nem derruba o app com resposta gigante.
+    private static readonly HttpClient Http = new(new HttpClientHandler
+    {
+        UseCookies = false,
+        AllowAutoRedirect = false,
+    })
+    {
+        Timeout = TimeSpan.FromSeconds(4),
+        MaxResponseContentBufferSize = PlugHttp.MaxResponseBytes,
+    };
 
     private sealed class SessionExpiredException : Exception { }
 
@@ -130,6 +142,7 @@ public sealed class TapoPowerSource : IPowerSource, IPowerSourceDiagnostics
     private readonly string _baseUrl;
     private readonly string _email;
     private readonly string _password;
+    private readonly bool _allowLegacyProtocol;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private bool _legacyProtocol;
     private bool _badCredentials;
@@ -137,12 +150,28 @@ public sealed class TapoPowerSource : IPowerSource, IPowerSourceDiagnostics
     private string _klapCookie = "";
     private LegacySession? _legacy;
 
-    public TapoPowerSource(string host, string email, string password)
+    public TapoPowerSource(string host, string email, string password,
+        bool allowLegacyProtocol = false)
     {
         _baseUrl = PlugHttp.BaseUrl(host);
-        _email = email.Trim();
+        // e-mail da conta TP-Link não diferencia maiúsculas: normalizar evita a
+        // segunda variante de login (cada variante é uma tentativa contra a tomada)
+        _email = email.Trim().ToLowerInvariant();
         _password = password;
+        _allowLegacyProtocol = allowLegacyProtocol;
     }
+
+    /// <summary>Limpa a trava interna de credencial recusada. Quem chama é a ação
+    /// explícita do usuário (Atualizar/editar), nunca o polling — antes, corrigir a
+    /// senha no app Tapo não destravava o protocolo interno até reiniciar o app.</summary>
+    public void ResetBadCredentials()
+    {
+        _badCredentials = false;
+        _legacyProtocol = false;
+        ResetSession();
+    }
+
+    public bool BadCredentials => _badCredentials;
 
     public string Name => "Tomada Tapo (" + _baseUrl.Replace("http://", "") + ")";
     public PowerOrigin Origin => PowerOrigin.Measured;
@@ -191,7 +220,18 @@ public sealed class TapoPowerSource : IPowerSource, IPowerSourceDiagnostics
             if (!_legacyProtocol && _klap is null)
             {
                 var status = await KlapHandshakeAsync(ct);
-                if (status == HandshakeStatus.NotSupported) _legacyProtocol = true;
+                if (status == HandshakeStatus.NotSupported)
+                {
+                    if (!_allowLegacyProtocol)
+                    {
+                        LastError = "a tomada só respondeu pelo protocolo antigo (securePassthrough) "
+                            + "e o app não usou esse caminho por segurança: nele, um aparelho falso na "
+                            + "rede poderia receber a senha da conta TP-Link. Se esta tomada é antiga e "
+                            + "você confia na sua rede, ative a opção Permitir protocolo antigo ao editar a tomada.";
+                        return new Attempt(null, false);
+                    }
+                    _legacyProtocol = true;
+                }
                 else if (status != HandshakeStatus.Ok) return new Attempt(null, false);
             }
             if (_legacyProtocol && _legacy is null && !await LegacyLoginAsync(ct)) return new Attempt(null, false);
@@ -211,7 +251,15 @@ public sealed class TapoPowerSource : IPowerSource, IPowerSourceDiagnostics
             }
             if (root.TryGetProperty("result", out var result) && result.ValueKind == JsonValueKind.Object
                 && result.TryGetProperty("current_power", out var power) && power.ValueKind == JsonValueKind.Number)
-                return new Attempt(power.GetDouble() / 1000.0, false); // a Tapo informa em miliwatts
+            {
+                var watts = power.GetDouble() / 1000.0; // a Tapo informa em miliwatts
+                if (!double.IsFinite(watts) || watts < 0 || watts > 4000)
+                {
+                    LastError = "a tomada informou uma potência impossível para uma P110/P115";
+                    return new Attempt(null, false);
+                }
+                return new Attempt(watts, false);
+            }
 
             LastError = "a tomada não informou a potência (só a P110 e a P115 medem energia)";
             return new Attempt(null, false);
@@ -264,6 +312,8 @@ public sealed class TapoPowerSource : IPowerSource, IPowerSourceDiagnostics
         return content;
     }
 
+    // Só para o KLAP: conferir o hash localmente, sem mandar nada à tomada.
+    // Não é tentativa de login — quem prova conhecer a conta primeiro é a tomada.
     private IEnumerable<string> UserVariants()
     {
         yield return _email;
@@ -277,15 +327,16 @@ public sealed class TapoPowerSource : IPowerSource, IPowerSourceDiagnostics
     {
         var localSeed = RandomNumberGenerator.GetBytes(16);
         using var first = new HttpRequestMessage(HttpMethod.Post, _baseUrl + "/app/handshake1") { Content = BinaryContent(localSeed) };
-        using var firstResponse = await Http.SendAsync(first, ct);
+        using var firstResponse = await Http.SendAsync(first, HttpCompletionOption.ResponseHeadersRead, ct);
         if (firstResponse.StatusCode == HttpStatusCode.NotFound) return HandshakeStatus.NotSupported; // firmware antigo
         if (!firstResponse.IsSuccessStatusCode)
         {
-            LastError = "a tomada recusou a conexão (HTTP " + (int)firstResponse.StatusCode + ")";
+            LastError = "a tomada recusou a conexão (HTTP " + (int)firstResponse.StatusCode
+                + " " + firstResponse.StatusCode + ")";
             return HandshakeStatus.Failed;
         }
 
-        var body = await firstResponse.Content.ReadAsByteArrayAsync(ct);
+        var body = await PlugHttp.ReadCappedAsync(firstResponse, 1024, ct);
         if (body.Length != 48)
         {
             LastError = "resposta inesperada da tomada (não parece uma Tapo)";
@@ -307,10 +358,10 @@ public sealed class TapoPowerSource : IPowerSource, IPowerSourceDiagnostics
                     Content = BinaryContent(KlapCipher.ClientHash(localSeed, remoteSeed, auth, v2))
                 };
                 if (cookie.Length > 0) second.Headers.TryAddWithoutValidation("Cookie", cookie);
-                using var secondResponse = await Http.SendAsync(second, ct);
+                using var secondResponse = await Http.SendAsync(second, HttpCompletionOption.ResponseHeadersRead, ct);
                 if (!secondResponse.IsSuccessStatusCode)
                 {
-                    LastError = "a tomada recusou o login (HTTP " + (int)secondResponse.StatusCode + ")";
+                    LastError = "a tomada recusou o login (HTTP " + (int)secondResponse.StatusCode + " " + secondResponse.StatusCode + ")";
                     return HandshakeStatus.Failed;
                 }
                 _klap = new KlapCipher(localSeed, remoteSeed, auth, v2);
@@ -330,16 +381,16 @@ public sealed class TapoPowerSource : IPowerSource, IPowerSourceDiagnostics
         var payload = klap.Encrypt(Encoding.UTF8.GetBytes(RequestJson()), out var seq);
         using var request = new HttpRequestMessage(HttpMethod.Post, _baseUrl + "/app/request?seq=" + seq) { Content = BinaryContent(payload) };
         if (_klapCookie.Length > 0) request.Headers.TryAddWithoutValidation("Cookie", _klapCookie);
-        using var response = await Http.SendAsync(request, ct);
+        using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
         if (response.StatusCode == HttpStatusCode.Forbidden) throw new SessionExpiredException();
         if (!response.IsSuccessStatusCode)
         {
-            LastError = "a tomada recusou o pedido (HTTP " + (int)response.StatusCode + ")";
+            LastError = "a tomada recusou o pedido (HTTP " + (int)response.StatusCode + " " + response.StatusCode + ")";
             ResetSession();
             return null;
         }
 
-        var body = await response.Content.ReadAsByteArrayAsync(ct);
+        var body = await PlugHttp.ReadCappedAsync(response, PlugHttp.MaxResponseBytes, ct);
         try
         {
             return Encoding.UTF8.GetString(klap.Decrypt(body, seq));
@@ -362,15 +413,16 @@ public sealed class TapoPowerSource : IPowerSource, IPowerSourceDiagnostics
 
         var handshake = JsonSerializer.Serialize(new { method = "handshake", @params = new { key = pem.ToString() }, requestTimeMils = 0 });
         using var request = new HttpRequestMessage(HttpMethod.Post, _baseUrl + "/app") { Content = new StringContent(handshake, Encoding.UTF8, "application/json") };
-        using var response = await Http.SendAsync(request, ct);
+        using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
         if (!response.IsSuccessStatusCode)
         {
-            LastError = "a tomada recusou a conexão (HTTP " + (int)response.StatusCode + ")";
+            LastError = "a tomada recusou a conexão (HTTP " + (int)response.StatusCode + " " + response.StatusCode + ")";
             return false;
         }
 
         var cookie = SessionCookie(response);
-        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+        using var doc = JsonDocument.Parse(
+            await PlugHttp.ReadCappedStringAsync(response, PlugHttp.MaxResponseBytes, ct));
         var root = doc.RootElement;
         if (ErrorCode(root) != 0 || !root.TryGetProperty("result", out var result) || !result.TryGetProperty("key", out var keyElement)
             || keyElement.ValueKind != JsonValueKind.String)
@@ -388,9 +440,10 @@ public sealed class TapoPowerSource : IPowerSource, IPowerSourceDiagnostics
         var session = new LegacySession(secret[..16], secret[16..], cookie);
 
         var lastCode = 0;
-        foreach (var user in UserVariants())
+        // UMA tentativa de login, com o e-mail já normalizado: a segunda variante
+        // (maiúsculas/minúsculas) dobrava as tentativas contra a trava 2203.
         {
-            var userHex = Convert.ToHexString(SHA1.HashData(Encoding.UTF8.GetBytes(user))).ToLowerInvariant();
+            var userHex = Convert.ToHexString(SHA1.HashData(Encoding.UTF8.GetBytes(_email))).ToLowerInvariant();
             var login = JsonSerializer.Serialize(new
             {
                 method = "login_device",
@@ -413,7 +466,6 @@ public sealed class TapoPowerSource : IPowerSource, IPowerSourceDiagnostics
                 _legacy = session;
                 return true;
             }
-            if (lastCode != -1501) break;
         }
 
         if (lastCode == -1501)
@@ -443,16 +495,17 @@ public sealed class TapoPowerSource : IPowerSource, IPowerSourceDiagnostics
 
         using var request = new HttpRequestMessage(HttpMethod.Post, _baseUrl + path) { Content = new StringContent(outer, Encoding.UTF8, "application/json") };
         if (session.Cookie.Length > 0) request.Headers.TryAddWithoutValidation("Cookie", session.Cookie);
-        using var response = await Http.SendAsync(request, ct);
+        using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
         if (response.StatusCode == HttpStatusCode.Forbidden) throw new SessionExpiredException();
         if (!response.IsSuccessStatusCode)
         {
-            LastError = "a tomada recusou o pedido (HTTP " + (int)response.StatusCode + ")";
+            LastError = "a tomada recusou o pedido (HTTP " + (int)response.StatusCode + " " + response.StatusCode + ")";
             ResetSession();
             return null;
         }
 
-        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+        using var doc = JsonDocument.Parse(
+            await PlugHttp.ReadCappedStringAsync(response, PlugHttp.MaxResponseBytes, ct));
         var root = doc.RootElement;
         var code = ErrorCode(root);
         if (code == 9999) throw new SessionExpiredException();
@@ -464,7 +517,14 @@ public sealed class TapoPowerSource : IPowerSource, IPowerSourceDiagnostics
             return null;
         }
 
-        var plain = aes.DecryptCbc(Convert.FromBase64String(reply.GetString()!), session.Iv, PaddingMode.PKCS7);
+        var cipherBytes = Convert.FromBase64String(reply.GetString()!);
+        if (cipherBytes.Length > PlugHttp.MaxResponseBytes)
+        {
+            LastError = "a tomada respondeu com dados demais — não parece uma Tapo";
+            ResetSession();
+            return null;
+        }
+        var plain = aes.DecryptCbc(cipherBytes, session.Iv, PaddingMode.PKCS7);
         return Encoding.UTF8.GetString(plain);
     }
 }

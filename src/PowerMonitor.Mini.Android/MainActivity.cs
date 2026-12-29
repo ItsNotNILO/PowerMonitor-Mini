@@ -14,7 +14,7 @@ using PowerMonitor.Tapo;
 namespace PowerMonitor.Mini.Android;
 
 /// <summary>
-/// PowerMonitor Mini 0.1.5: monitora tomadas Tapo direto do celular, pela rede Wi-Fi de casa,
+/// PowerMonitor Mini 0.1.7: monitora tomadas Tapo direto do celular, pela rede Wi-Fi de casa,
 /// com o PC desligado e sem internet/nuvem. Quatro telas: Agora, Histórico, Conta, Tomadas.
 /// Esta é a ÚNICA declaração da activity (o AndroidManifest.xml não declara activity):
 /// na 0.1.0 havia as duas e o launcher mostrava dois ícones, um para uma classe inexistente.
@@ -39,6 +39,7 @@ public sealed class MainActivity : Activity
     private string? _lastStatePlugId;   // estado só vale para a tomada que o produziu
     private string? _lastError;
     private string? _historyError;      // erro do histórico não finge erro da leitura ao vivo
+    private string? _historyWarning;    // histórico parcial: dado bom fica, aviso aparece
     private string? _historyPlugId;
     private DateTime _historyForDate = DateTime.MinValue;
     private int _generation;            // troca de tomada invalida leitura em voo da anterior
@@ -48,7 +49,8 @@ public sealed class MainActivity : Activity
     private BillingEntry? _billDraft;   // edição da Conta não some ao trocar de aba
     private double[]? _hourlyWh;          // últimas 168 horas (7 dias), Wh por hora
     private DateTimeOffset _hourlyStart;
-    private double[]? _dailyWh;           // dias do mês atual, Wh por dia
+    private DailyHistory? _dailyHistory;  // série diária: mês atual + até 3 anteriores
+    private int _historyMonthOffset;      // 0 = mês atual, -3 = o mais antigo navegável
     private bool _historyByDay;
     private bool _busy;
     private bool _historyBusy;
@@ -58,7 +60,9 @@ public sealed class MainActivity : Activity
     // sozinho (login repetido pode travar a conta na tomada — erro 2203) até o toque manual.
     private int _pollFailures;
     private DateTime _nextPollUtc = DateTime.MinValue;
-    private bool _authBlocked;
+#if TEST_BUILD
+    private Button? _recorderButton;
+#endif
 
     private FrameLayout _content = null!;
     private TextView _demoBanner = null!;
@@ -80,6 +84,9 @@ public sealed class MainActivity : Activity
 
     protected override void OnCreate(Bundle? savedInstanceState)
     {
+        // Timeout padrão de regex ANTES de qualquer uso: PDF adulterado com padrão
+        // patológico não congela a importação (só vale se definido na abertura).
+        AppContext.SetData("REGEX_DEFAULT_MATCH_TIMEOUT", TimeSpan.FromSeconds(2));
         base.OnCreate(savedInstanceState);
         _tab = savedInstanceState?.GetString("tab") ?? "agora";
         CrashLog.Install(this);
@@ -127,6 +134,17 @@ public sealed class MainActivity : Activity
         _demoBanner.Visibility = ViewStates.Gone;
         root.AddView(_demoBanner);
 
+#if TEST_BUILD
+        // Gravador de teste: botão sempre visível nesta compilação, estado claro.
+        // Na versão limpa este bloco nem compila.
+        _recorderButton = Ui.SecondaryButton(this, "● Gravar teste");
+        _recorderButton.Click += (_, _) => ToggleRecorder();
+        var recorderLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
+        recorderLp.SetMargins(Dp(18), Dp(6), Dp(18), Dp(2));
+        root.AddView(_recorderButton, recorderLp);
+        UpdateRecorderButton();
+#endif
         _content = new FrameLayout(this);
         root.AddView(_content, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MatchParent, 0, 1f));
@@ -363,7 +381,12 @@ public sealed class MainActivity : Activity
             existing = new PlugEntry(DemoPlug.IdPrefix + Guid.NewGuid().ToString("N"),
                 DemoPlug.DisplayName, "demonstração (sem rede)", "");
             _plugs.Add(existing);
-            _storage.SavePlugs(_plugs);
+            if (!_storage.SavePlugs(_plugs))
+            {
+                _plugs.Remove(existing);
+                Toast("Não consegui salvar a tomada de demonstração neste celular.");
+                return;
+            }
             _storage.DemoOn = true;
         }
         _storage.SelectedPlugId = existing.Id;
@@ -412,12 +435,13 @@ public sealed class MainActivity : Activity
         _generation++;
         _source?.Dispose(); _source = null; _sourcePlugId = null;
         _lastState = null; _lastStatePlugId = null;
-        _hourlyWh = null; _dailyWh = null; _historyPlugId = null;
+        _hourlyWh = null; _dailyHistory = null; _historyMonthOffset = 0; _historyPlugId = null;
         _historyForDate = DateTime.MinValue;
-        _lastError = null; _historyError = null;
+        _lastError = null; _historyError = null; _historyWarning = null;
         _wattsHistory.Clear();
         _lastUpdateAt = null;
-        _authBlocked = false; _pollFailures = 0; _nextPollUtc = DateTime.MinValue;
+        // orçamento de login NÃO zera ao trocar de tomada: ele é persistido por tomada
+        _pollFailures = 0; _nextPollUtc = DateTime.MinValue;
         _historyFailures = 0; _nextHistoryUtc = DateTime.MinValue;
     }
 
@@ -436,6 +460,10 @@ public sealed class MainActivity : Activity
     {
         if (tab != _tab) CaptureBillDraft();
         _tab = tab;
+#if TEST_BUILD
+        RecLog("tela", "abriu a tela " + tab
+            + (SelectedPlug is { } sp ? " (tomada " + sp.Name + ", " + PlugHost.Mask(sp.Host) + ")" : ""));
+#endif
         if (_demoBanner is not null)
             _demoBanner.Visibility = SelectedPlug?.IsDemo == true
                 ? ViewStates.Visible : ViewStates.Gone;
@@ -471,10 +499,11 @@ public sealed class MainActivity : Activity
         var password = _storage.LoadPassword(plug.Id);
         if (password is null) return null;
         _source?.Dispose();
-        _source = new TapoClientPowerSource(plug.Host, plug.Email, password);
+        _source = new TapoClientPowerSource(plug.Host, plug.Email, password,
+            plug.AllowLegacyProtocol);
         _sourcePlugId = plug.Id;
         if (_lastStatePlugId != plug.Id) { _lastState = null; _lastStatePlugId = null; }
-        if (_historyPlugId != plug.Id) { _hourlyWh = null; _dailyWh = null; }
+        if (_historyPlugId != plug.Id) { _hourlyWh = null; _dailyHistory = null; _historyMonthOffset = 0; }
         return _source;
     }
 
@@ -487,9 +516,15 @@ public sealed class MainActivity : Activity
         RedFlagLevel = _billing.Flag == "red2" ? 2 : 1,
     }.EffectiveRateRsKwh;
 
-    private string Money(double kwh) => RateRsKwh > 0
-        ? "R$ " + (kwh * RateRsKwh).ToString("N2", PtBr)
-        : "R$ — (configure a conta)";
+    private string Money(double kwh)
+    {
+        // bandeira desconhecida/corrompida não cobra como verde em silêncio
+        if (TariffFlagState.FromBilling(_billing.Flag, _billing.TariffRsKwh).IsUnknownFlag)
+            return "R$ — (bandeira desconhecida: confira a Conta)";
+        return RateRsKwh > 0
+            ? "R$ " + (kwh * RateRsKwh).ToString("N2", PtBr)
+            : "R$ — (configure a conta)";
+    }
 
     private static string Kwh(double value) => value.ToString("N2", PtBr) + " kWh";
 
@@ -498,11 +533,11 @@ public sealed class MainActivity : Activity
         if (string.IsNullOrWhiteSpace(raw)) return "A tomada não respondeu.";
         var lower = raw.ToLowerInvariant();
         if (AuthError.IsAuthError(raw))
-            return "A tomada recusou o e-mail/senha da conta TP-Link. Confira os dados e se a compatibilidade com terceiros está ligada no app Tapo (Eu > Configurações > Compatibilidade com terceiros). Detalhe: " + raw;
+            return "A tomada recusou o e-mail/senha da conta TP-Link. Confira os dados e se a compatibilidade com terceiros está ligada no app Tapo (Eu > Configurações > Compatibilidade com terceiros). Detalhe: " + SanitizeError(raw);
         if (lower.Contains("timeout") || lower.Contains("timed out") || lower.Contains("unreachable") || lower.Contains("refused")
             || lower.Contains("no route") || lower.Contains("failed to connect") || lower.Contains("name resolution"))
-            return "Não achei a tomada na rede. Confira se o celular está no mesmo Wi-Fi de casa, se o IP está certo e se a tomada está ligada na energia. Detalhe: " + raw;
-        return "Não consegui falar com a tomada. Detalhe: " + raw;
+            return "Não achei a tomada na rede. Confira se o celular está no mesmo Wi-Fi de casa, se o IP está certo e se a tomada está ligada na energia. Detalhe: " + SanitizeError(raw);
+        return "Não consegui falar com a tomada. Detalhe: " + SanitizeError(raw);
     }
 
     private void Alert(string title, string message)
@@ -521,6 +556,94 @@ public sealed class MainActivity : Activity
     private static bool IsAuthError(string? raw) => AuthError.IsAuthError(raw);
 
     private void Toast(string message) => global::Android.Widget.Toast.MakeText(this, message, ToastLength.Long)!.Show();
+
+#if TEST_BUILD
+    private void UpdateRecorderButton()
+    {
+        if (_recorderButton is null) return;
+        _recorderButton.Text = TestRecorder.IsRecording
+            ? "■ GRAVANDO teste (" + TestRecorder.EventCount + " eventos) — tocar para encerrar e compartilhar"
+            : "● Gravar teste";
+    }
+
+    private void ToggleRecorder()
+    {
+        if (!TestRecorder.IsRecording)
+        {
+            var plug = SelectedPlug;
+            TestRecorder.Start(this, plug?.Name ?? "(nenhuma tomada)", plug?.Host);
+            Toast("Gravando o teste. Use o app e toque de novo para encerrar e compartilhar o registro.");
+        }
+        else
+        {
+            var text = TestRecorder.Stop();
+            try { TestRecorder.Share(this, text); }
+            catch (Exception ex) { Alert("Não consegui compartilhar", ex.Message); }
+        }
+        UpdateRecorderButton();
+    }
+
+    private void RecLog(string category, string message)
+    {
+        TestRecorder.Log(category, message);
+        UpdateRecorderButton();
+    }
+#endif
+
+    // ---------- orçamento de login por tomada (anti-2203, persistido) ----------
+
+    private LoginBudgetState BudgetFor(PlugEntry plug) => _storage.LoadLoginBudget(plug.Id);
+
+    /// <summary>Portão de qualquer rodada que pode tentar login. Automático nunca
+    /// tenta após recusa; explícito tenta, exceto no resfriamento de 30 min.</summary>
+    private bool TryBeginLogin(PlugEntry plug, bool explicitAction, out string? reason)
+    {
+        var budget = BudgetFor(plug);
+        var allowed = LoginBudget.CanAttempt(budget, DateTimeOffset.Now, explicitAction, out reason);
+#if TEST_BUILD
+        if (!allowed)
+            RecLog("freio-login", "tentativa " + (explicitAction ? "explícita" : "automática")
+                + " barrada para " + plug.Name + ": " + reason);
+        else if (budget.AuthFailures > 0)
+            RecLog("freio-login", "tentativa explícita permitida para " + plug.Name
+                + " após " + budget.AuthFailures + " recusa(s)");
+#endif
+        return allowed;
+    }
+
+    private void RegisterLoginSuccess(PlugEntry plug)
+    {
+        if (BudgetFor(plug).AuthFailures > 0)
+        {
+            _storage.SaveLoginBudget(plug.Id, LoginBudget.RecordSuccess());
+#if TEST_BUILD
+            RecLog("freio-login", "login aceito para " + plug.Name + "; orçamento zerado");
+#endif
+        }
+    }
+
+    private void RegisterLoginAuthFailure(PlugEntry plug, string? error)
+    {
+        var next = LoginBudget.RecordAuthFailure(BudgetFor(plug), DateTimeOffset.Now);
+        _storage.SaveLoginBudget(plug.Id, next);
+#if TEST_BUILD
+        RecLog("freio-login", "recusa de credencial em " + plug.Name + " ("
+            + next.AuthFailures + " seguida(s)"
+            + (next.BlockedUntilUtc is not null ? ", resfriamento de 30 min" : "")
+            + "): " + SanitizeError(error));
+#endif
+    }
+
+    /// <summary>Detalhe de erro para a tela sem vazar e-mail/IP e sem texto gigante.</summary>
+    private static string SanitizeError(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "";
+        var clean = System.Text.RegularExpressions.Regex.Replace(raw,
+            @"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "[e-mail oculto]");
+        clean = System.Text.RegularExpressions.Regex.Replace(clean,
+            @"\b(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}\b", "$1.$2.*.*");
+        return clean.Length <= 300 ? clean : clean[..300] + "…";
+    }
 
     // ---------- tela Agora ----------
 
@@ -651,7 +774,15 @@ public sealed class MainActivity : Activity
             ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent);
         refreshLabelLp.SetMargins(Dp(6), 0, 0, 0);
         refresh.AddView(refreshLabel, refreshLabelLp);
-        refresh.Click += async (_, _) => { await RefreshStateAsync(); await RefreshHistoryAsync(force: true); };
+        refresh.Click += async (_, _) =>
+        {
+            await RefreshStateAsync();
+            // curto-circuito da rodada: se a leitura acabou de ser recusada,
+            // o histórico não tenta outro login no mesmo toque (anti-2203)
+            var current = SelectedPlug;
+            if (current is null || current.IsDemo || BudgetFor(current).AuthFailures == 0)
+                await RefreshHistoryAsync(force: true);
+        };
         heroFoot.AddView(refresh);
         hero.AddView(heroFoot, footLp);
 
@@ -829,7 +960,9 @@ public sealed class MainActivity : Activity
             ? state.SurchargeRsKwh > 0
                 ? $"Vigente: {state.DisplayName.ToLowerInvariant()}, com acréscimo de R$ {state.SurchargeRsKwh.ToString("N5", PtBr)} por kWh (antes dos impostos), conforme a conta salva na tela Conta."
                 : "Vigente: verde, sem acréscimo por kWh, conforme a conta salva na tela Conta."
-            : "Nenhuma conta configurada ainda, então nenhuma bandeira está acesa. Importe o PDF da conta ou digite os valores na tela Conta.";
+            : state.IsUnknownFlag
+                ? "A bandeira salva na conta está desconhecida/corrompida, então nenhuma acende e o custo em R$ fica suspenso (não cobro como verde). Confira na tela Conta."
+                : "Nenhuma conta configurada ainda, então nenhuma bandeira está acesa. Importe o PDF da conta ou digite os valores na tela Conta.";
         ShowStyled(new AlertDialog.Builder(this)!
             .SetTitle("Bandeira tarifária")!
             .SetMessage(message)!
@@ -915,6 +1048,7 @@ public sealed class MainActivity : Activity
             _wattsView.Text = state.Watts is { } w ? w.ToString("N0", PtBr) : "—";
             _gaugeView?.SetWatts(state.Watts);
             _wattsSubView!.Text = state.Watts is { } watts && RateRsKwh > 0
+                && !TariffFlagState.FromBilling(_billing.Flag, _billing.TariffRsKwh).IsUnknownFlag
                 ? "≈ R$ " + (watts / 1000.0 * RateRsKwh).ToString("N2", PtBr) + " por hora nesse ritmo"
                 : state.IsOn switch
                 {
@@ -956,31 +1090,37 @@ public sealed class MainActivity : Activity
         _errorView.Visibility = _lastError is null ? ViewStates.Gone : ViewStates.Visible;
     }
 
-    private double? TodayKwhFromHistory()
-    {
-        if (_hourlyWh is null) return null;
-        var today = DateTimeOffset.Now.Date;
-        double sum = 0;
-        var found = false;
-        for (var i = 0; i < _hourlyWh.Length; i++)
-            if (_hourlyStart.AddHours(i).Date == today) { sum += _hourlyWh[i]; found = true; }
-        return found ? sum / 1000.0 : null;
-    }
+    private double? TodayKwhFromHistory() =>
+        _historyPlugId == SelectedPlug?.Id
+            ? HistoryWindow.TodayKwh(_hourlyWh, _hourlyStart, DateTimeOffset.Now)
+            : null;
 
-    private double? MonthKwhFromHistory() =>
-        _dailyWh is null ? null : _dailyWh.Sum() / 1000.0;
+    private double? MonthKwhFromHistory()
+    {
+        // só vale como "mês até agora" se o recorte cobre do dia 1 até hoje;
+        // recorte parcial subcontaria em silêncio no cartão da tela Agora
+        var slice = _dailyHistory?.SliceForOffset(DateTimeOffset.Now, 0);
+        return slice is { IsComplete: true } ? slice.TotalKwh : null;
+    }
 
     private async Task RefreshStateAsync(bool manual = true)
     {
         if (_busy) return;
-        if (!manual && _authBlocked) return; // só o toque manual retenta login recusado
-        if (manual) { _authBlocked = false; _nextPollUtc = DateTime.MinValue; }
+        var plug = SelectedPlug;
+        if (plug is null) return;
+        // Freio anti-2203 persistido: polling/tab/reabrir não rearma; só o toque
+        // manual é ação explícita, e mesmo ele respeita o resfriamento.
+        if (!plug.IsDemo && !TryBeginLogin(plug, explicitAction: manual, out var budgetReason))
+        {
+            _lastError = budgetReason;
+            RunOnUiThread(UpdateNowViews);
+            return;
+        }
         _busy = true;
         var generation = _generation;
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
         try
         {
-            var plug = SelectedPlug;
-            if (plug is null) return;
             if (plug.IsDemo)
             {
                 var now = DateTimeOffset.Now;
@@ -988,17 +1128,21 @@ public sealed class MainActivity : Activity
                 _lastState = new TapoClientPowerSource.TapoState(
                     DemoPlug.WattsNow(now, isOn), DemoPlug.VoltageNow(now),
                     DemoPlug.CurrentNow(now, isOn), isOn,
-                    DemoPlug.TodayKwh(now), DemoPlug.MonthKwh(now));
+                    DemoPlug.TodayKwh(now, isOn), DemoPlug.MonthKwh(now, isOn));
                 _lastStatePlugId = plug.Id;
                 _lastError = null;
                 _pollFailures = 0;
-                _authBlocked = false;
                 _lastUpdateAt = DateTime.Now;
                 if (_lastState.Watts is { } demoWatts)
                 {
                     _wattsHistory.Add(demoWatts);
                     if (_wattsHistory.Count > 40) _wattsHistory.RemoveAt(0);
                 }
+#if TEST_BUILD
+                RecLog("consulta-estado", "demonstração " + (manual ? "manual" : "automática")
+                    + " ok em " + stopwatch.ElapsedMilliseconds + " ms: "
+                    + DescribeState(_lastState));
+#endif
                 if (NeedsHistory(plug)) _ = RefreshHistoryAsync();
                 return;
             }
@@ -1006,11 +1150,12 @@ public sealed class MainActivity : Activity
             if (source is null)
             {
                 _lastError = "A senha desta tomada não está mais guardada neste celular. Edite a tomada e digite a senha de novo.";
-                _authBlocked = true; // sem senha, polling só repetiria o mesmo aviso
+#if TEST_BUILD
+                RecLog("erro", "senha não guardada para " + plug.Name);
+#endif
                 return;
             }
-            // 35s: biblioteca pode gastar 10s (TPAP) + 10s (descoberta) e ainda sobra
-            // tempo para o protocolo interno — com 20s o fallback era inalcançável.
+            if (manual) source.ResetAuthBlock();
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(35));
             var state = await source.ReadStateAsync(cts.Token);
             if (generation != _generation) return; // trocou de tomada no meio: descarta
@@ -1020,28 +1165,50 @@ public sealed class MainActivity : Activity
             if (state is not null)
             {
                 _pollFailures = 0;
-                _authBlocked = false;
+                RegisterLoginSuccess(plug);
                 _lastUpdateAt = DateTime.Now;
                 if (state.Watts is { } wattsNow)
                 {
                     _wattsHistory.Add(wattsNow);
                     if (_wattsHistory.Count > 40) _wattsHistory.RemoveAt(0);
                 }
+#if TEST_BUILD
+                RecLog("consulta-estado", (manual ? "manual" : "automática") + " ok em "
+                    + stopwatch.ElapsedMilliseconds + " ms (" + plug.Name + ", "
+                    + PlugHost.Mask(plug.Host) + "): " + DescribeState(state));
+#endif
                 if (NeedsHistory(plug)) _ = RefreshHistoryAsync();
             }
-            else RegisterPollFailure(source.LastError);
+            else
+            {
+                if (IsAuthError(source.LastError)) RegisterLoginAuthFailure(plug, source.LastError);
+                RegisterPollFailure(source.LastError);
+#if TEST_BUILD
+                RecLog("erro", "consulta de estado " + (manual ? "manual" : "automática")
+                    + " falhou em " + stopwatch.ElapsedMilliseconds + " ms (" + plug.Name
+                    + "): " + SanitizeError(source.LastError));
+#endif
+            }
         }
         catch (System.OperationCanceledException)
         {
             if (generation != _generation) return;
             _lastError = "timeout";
             RegisterPollFailure(null);
+#if TEST_BUILD
+            RecLog("erro", "consulta de estado estourou o tempo (" + plug.Name + ")");
+#endif
         }
         catch (Exception ex)
         {
             if (generation != _generation) return;
             _lastError = ex.Message;
+            if (IsAuthError(ex.Message)) RegisterLoginAuthFailure(plug, ex.Message);
             RegisterPollFailure(ex.Message);
+#if TEST_BUILD
+            RecLog("erro", "consulta de estado falhou (" + plug.Name + "): "
+                + SanitizeError(ex.Message));
+#endif
         }
         finally
         {
@@ -1050,12 +1217,23 @@ public sealed class MainActivity : Activity
         }
     }
 
+#if TEST_BUILD
+    private static string DescribeState(TapoClientPowerSource.TapoState state) =>
+        (state.Watts?.ToString("N0", PtBr) ?? "—") + " W, "
+        + (state.VoltageVolts?.ToString("N0", PtBr) ?? "—") + " V, "
+        + (state.CurrentAmps?.ToString("N2", PtBr) ?? "—") + " A, "
+        + (state.IsOn switch { true => "ligada", false => "desligada", null => "liga/desliga indisponível" })
+        + ", hoje " + (state.TodayKwh?.ToString("N2", PtBr) ?? "—") + " kWh"
+        + ", mês " + (state.MonthKwh?.ToString("N2", PtBr) ?? "—") + " kWh";
+#endif
+
     /// <summary>Espaça o polling após falha (3s → 6 → 12 → 24 → 48 → 60s) e para de vez
     /// quando a tomada recusa a senha: login repetido a cada 3s pode travar a conta (2203).
     /// Toque em Atualizar tenta de novo na hora; trocar de aba, não.</summary>
     private void RegisterPollFailure(string? error)
     {
-        if (IsAuthError(error)) { _authBlocked = true; return; }
+        // recusa de credencial já foi registrada no orçamento persistido;
+        // aqui só espaça o polling de rede
         _pollFailures++;
         var delaySeconds = Math.Min(60, 3 << Math.Min(_pollFailures - 1, 5));
         _nextPollUtc = DateTime.UtcNow.AddSeconds(delaySeconds);
@@ -1066,7 +1244,6 @@ public sealed class MainActivity : Activity
     private void RegisterHistoryFailure(string? error)
     {
         _historyError = error;
-        if (IsAuthError(error)) { _authBlocked = true; return; }
         _historyFailures++;
         var delaySeconds = Math.Min(300, 15 << Math.Min(_historyFailures - 1, 5));
         _nextHistoryUtc = DateTime.UtcNow.AddSeconds(delaySeconds);
@@ -1088,8 +1265,8 @@ public sealed class MainActivity : Activity
     private void PollTick()
     {
         if (!_polling) return;
-        if (_tab == "agora" && !_authBlocked && DateTime.UtcNow >= _nextPollUtc)
-            _ = RefreshStateAsync(manual: false);
+        if (_tab == "agora" && DateTime.UtcNow >= _nextPollUtc)
+            _ = RefreshStateAsync(manual: false); // o orçamento barra se houve recusa
         _pollHandler.PostDelayed(PollTick, 3000);
     }
 
@@ -1105,24 +1282,45 @@ public sealed class MainActivity : Activity
             return;
         }
         // Desligar pede confirmação: toque acidental não pode desligar PC/ventilador.
+#if TEST_BUILD
+        RecLog("liga-desliga", "confirmação de desligar pedida para " + plug.Name);
+#endif
         ShowStyled(new AlertDialog.Builder(this)!
             .SetTitle("Desligar " + plug.Name + "?")!
             .SetMessage("O aparelho ligado nesta tomada vai desligar na hora.")!
-            .SetNegativeButton("Cancelar", (_, _) => { })!
+            .SetNegativeButton("Cancelar", (_, _) =>
+            {
+#if TEST_BUILD
+                RecLog("liga-desliga", "desligar cancelado pelo usuário (" + plug.Name + ")");
+#endif
+            })!
             .SetPositiveButton("Desligar", (_, _) => _ = SetPowerAsync(plug, on: false))!);
     }
 
     private async Task SetPowerAsync(PlugEntry plug, bool on)
     {
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+#if TEST_BUILD
+        RecLog("liga-desliga", "pedido para " + (on ? "ligar " : "desligar ") + plug.Name);
+#endif
         if (plug.IsDemo)
         {
             _storage.DemoOn = on;
             if (!on) _wattsHistory.Clear();
+#if TEST_BUILD
+            RecLog("liga-desliga", "demonstração " + (on ? "ligada" : "desligada") + " (simulado)");
+#endif
             await RefreshStateAsync();
+            return;
+        }
+        if (!TryBeginLogin(plug, explicitAction: true, out var budgetReason))
+        {
+            Alert("Login pausado", budgetReason ?? "Login pausado para não travar a conta.");
             return;
         }
         var source = SourceFor(plug);
         if (source is null || _busy) return;
+        source.ResetAuthBlock();
         var generation = _generation;
         _busy = true;
         RunOnUiThread(UpdateNowViews);
@@ -1131,16 +1329,28 @@ public sealed class MainActivity : Activity
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
             var confirmed = await source.SetPowerAsync(on, cts.Token);
             if (generation != _generation) { _busy = false; return; }
+            if (confirmed) RegisterLoginSuccess(plug);
+            else if (IsAuthError(source.LastError)) RegisterLoginAuthFailure(plug, source.LastError);
+#if TEST_BUILD
+            RecLog("liga-desliga", (on ? "ligar " : "desligar ") + plug.Name
+                + (confirmed ? " confirmado pela tomada" : " NÃO confirmado")
+                + " em " + stopwatch.ElapsedMilliseconds + " ms"
+                + (confirmed ? "" : ": " + SanitizeError(source.LastError)));
+#endif
             if (!confirmed)
                 RunOnUiThread(() => Alert("Não confirmou",
                     "A tomada não confirmou o novo estado. " + HumanError(source.LastError)));
             _busy = false;
-            await RefreshStateAsync();
+            await RefreshStateAsync(manual: false);
         }
         catch (Exception ex)
         {
             _busy = false;
             if (generation != _generation) return;
+            if (IsAuthError(ex.Message)) RegisterLoginAuthFailure(plug, ex.Message);
+#if TEST_BUILD
+            RecLog("erro", "liga/desliga falhou (" + plug.Name + "): " + SanitizeError(ex.Message));
+#endif
             RunOnUiThread(() => Alert("Não consegui", HumanError(ex.Message)));
             await RefreshStateAsync(manual: false); // relê: pode ter desligado sem confirmar
         }
@@ -1196,6 +1406,45 @@ public sealed class MainActivity : Activity
         segLp.SetMargins(0, Dp(12), 0, 0);
         page.AddView(seg, segLp);
 
+        // seletor de mês da visão por dia (0.1.6): a tomada guarda até 3 meses
+        // anteriores e agora dá para navegar neles; padrão continua o mês atual
+        var now = DateTimeOffset.Now;
+        _historyMonthOffset = DailyHistory.ClampOffset(_historyMonthOffset);
+        MonthSlice? monthSlice = null;
+        if (_historyByDay)
+        {
+            var shownMonth = DailyHistory.MonthForOffset(now, _historyMonthOffset);
+            if (_dailyHistory is not null && _historyPlugId == plug.Id)
+                monthSlice = _dailyHistory.SliceForOffset(now, _historyMonthOffset);
+            var monthRow = new LinearLayout(this) { Orientation = Orientation.Horizontal };
+            monthRow.SetGravity(GravityFlags.CenterVertical);
+            Button MonthArrow(string glyph, bool enabled, string description, Action onClick)
+            {
+                var arrow = Ui.SecondaryButton(this, glyph, radiusDp: 999, sizeSp: 18);
+                arrow.Enabled = enabled;
+                arrow.Alpha = enabled ? 1f : 0.35f;
+                arrow.ContentDescription = description;
+                arrow.SetPadding(0, Dp(6), 0, Dp(6));
+                arrow.Click += (_, _) => onClick();
+                return arrow;
+            }
+            monthRow.AddView(MonthArrow("‹", _historyMonthOffset > -DailyHistory.MonthsBack,
+                "Mês anterior", () => { _historyMonthOffset--; BuildHistoryTab(); }),
+                new LinearLayout.LayoutParams(Dp(52), ViewGroup.LayoutParams.WrapContent));
+            var monthName = Ui.Label(this,
+                PtBr.TextInfo.ToTitleCase(shownMonth.ToString("MMMM 'de' yyyy", PtBr)), 16, bold: true);
+            monthName.Gravity = GravityFlags.Center;
+            monthRow.AddView(monthName,
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f));
+            monthRow.AddView(MonthArrow("›", _historyMonthOffset < 0,
+                "Próximo mês", () => { _historyMonthOffset++; BuildHistoryTab(); }),
+                new LinearLayout.LayoutParams(Dp(52), ViewGroup.LayoutParams.WrapContent));
+            var monthLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
+            monthLp.SetMargins(0, Dp(12), 0, 0);
+            page.AddView(monthRow, monthLp);
+        }
+
         var chartCard = Card(page, radiusDp: 22, paddingDp: 16);
         var chartHead = new LinearLayout(this) { Orientation = Orientation.Horizontal };
         chartHead.SetGravity(GravityFlags.Bottom);
@@ -1215,17 +1464,47 @@ public sealed class MainActivity : Activity
         chartCard.AddView(chartHead);
 
         var chart = new ChartView(this);
+        string? chartNote = null;
         if (_historyByDay)
         {
-            if (_dailyWh is not null && _historyPlugId == plug.Id)
+            if (monthSlice is null)
             {
-                var values = _dailyWh.Select(wh => wh / 1000.0).ToArray();
-                var labels = values.Select((_, i) => (i + 1) % 5 == 1 || i == values.Length - 1
-                    ? (i + 1).ToString(PtBr) : "").ToArray();
+                if (_dailyHistory is not null && _historyPlugId == plug.Id)
+                {
+                    totalView.Text = "—";
+                    summary.Text = "A tomada não devolveu esse mês";
+                    chartNote = "Esse mês não veio na memória da tomada — ela guarda até 3 meses por dia, "
+                        + "e só do que passou por ela desde que foi instalada.";
+                }
+            }
+            else if (!monthSlice.IsCurrent && !monthSlice.HasConsumption)
+            {
+                // zero em mês passado pode ser de antes da tomada existir: não é medição
+                totalView.Text = "—";
+                summary.Text = "Sem consumo registrado nesse mês";
+                chartNote = "Pode ser de antes da tomada ser instalada, ou um mês sem uso. "
+                    + "Zero aqui não é medição, então o app não finge um gráfico.";
+            }
+            else
+            {
+                var values = monthSlice.DailyWh.Select(wh => wh / 1000.0).ToArray();
+                var labels = values.Select((_, i) =>
+                {
+                    var day = monthSlice.FirstDay + i;
+                    return day % 5 == 1 || i == values.Length - 1 ? day.ToString(PtBr) : "";
+                }).ToArray();
                 chart.SetData(values, labels);
-                totalView.Text = values.Sum().ToString("N2", PtBr) + " kWh";
-                summary.Text = "Mês até agora";
-                moneyView.Text = Money(values.Sum());
+                totalView.Text = monthSlice.TotalKwh.ToString("N2", PtBr) + " kWh";
+                var expectedDays = monthSlice.IsCurrent
+                    ? now.Day : DateTime.DaysInMonth(monthSlice.Year, monthSlice.Month);
+                summary.Text = monthSlice.IsComplete
+                    ? monthSlice.IsCurrent ? "Mês até agora" : "Mês fechado"
+                    : "Parcial — a tomada devolveu " + values.Length.ToString(PtBr)
+                        + " de " + expectedDays.ToString(PtBr) + " dias";
+                moneyView.Text = Money(monthSlice.TotalKwh);
+                if (!monthSlice.IsCurrent)
+                    chartNote = "Custo calculado com a tarifa e a bandeira atuais da tela Conta — "
+                        + "na época, a bandeira pode ter sido outra.";
             }
         }
         else if (_hourlyWh is not null && _historyPlugId == plug.Id
@@ -1244,7 +1523,18 @@ public sealed class MainActivity : Activity
             ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
         chartLp.SetMargins(0, Dp(10), 0, 0);
         chartCard.AddView(chart, chartLp);
-        if (_historyError is not null && _hourlyWh is null)
+        if (chartNote is not null)
+        {
+            var noteLabel = Ui.Label(this, chartNote, 12.5f,
+                colorResource: Resource.Color.pm_muted);
+            noteLabel.SetLineSpacing(0, 1.45f);
+            var noteLabelLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent);
+            noteLabelLp.SetMargins(0, Dp(8), 0, 0);
+            chartCard.AddView(noteLabel, noteLabelLp);
+        }
+        if (_historyError is not null
+            && (_historyByDay ? monthSlice is null : _hourlyWh is null))
         {
             var error = Ui.Label(this, HumanError(_historyError), 13.5f, bold: true,
                 colorResource: Resource.Color.pm_red);
@@ -1254,9 +1544,20 @@ public sealed class MainActivity : Activity
             errorLp.SetMargins(0, Dp(8), 0, 0);
             chartCard.AddView(error, errorLp);
         }
+        if (_historyWarning is not null)
+        {
+            // histórico parcial: o dado bom continua na tela, com o aviso do que faltou
+            var warning = Ui.Label(this, _historyWarning, 13, bold: true,
+                colorResource: Resource.Color.pm_amber);
+            warning.SetLineSpacing(0, 1.45f);
+            var warningLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent);
+            warningLp.SetMargins(0, Dp(8), 0, 0);
+            chartCard.AddView(warning, warningLp);
+        }
 
         var note = Ui.NoteCard(this, Resource.Drawable.ic_info,
-            "A Tapo guarda 7 dias hora a hora e até 3 meses por dia. Ficou uma semana sem abrir o app? Ele recupera tudo ao conectar.");
+            "A Tapo guarda 7 dias hora a hora e até 3 meses por dia — na visão por dia, use as setas para ver os meses anteriores. Ficou uma semana sem abrir o app? Ele recupera tudo ao conectar.");
         var noteLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
         noteLp.SetMargins(0, Dp(12), 0, 0);
@@ -1273,81 +1574,202 @@ public sealed class MainActivity : Activity
     private async Task RefreshHistoryAsync(bool rebuild = false, bool force = false)
     {
         if (_historyBusy) return; // polling e botão juntos não disparam duas leituras
-        if (!force && (_authBlocked || DateTime.UtcNow < _nextHistoryUtc)) return;
-        if (force) { _authBlocked = false; _nextHistoryUtc = DateTime.MinValue; }
+        var plug = SelectedPlug;
+        if (plug is null) return;
+        if (!force && DateTime.UtcNow < _nextHistoryUtc) return;
+        // Histórico também pode tentar login: mesmo orçamento da leitura ao vivo.
+        // Automático não rearma após recusa; "Atualizar histórico" é explícito.
+        if (!plug.IsDemo && !TryBeginLogin(plug, explicitAction: force, out var budgetReason))
+        {
+            _historyError = budgetReason;
+            RunOnUiThread(() => { if (_tab == "historico") BuildHistoryTab(); });
+            return;
+        }
+        if (force) _nextHistoryUtc = DateTime.MinValue;
         _historyBusy = true;
         var generation = _generation;
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
         try
         {
-            var plug = SelectedPlug;
-            if (plug is null) return;
             if (plug.IsDemo)
             {
                 var demoNow = DateTimeOffset.Now;
+                var demoOn = _storage.DemoOn;
                 var demoToday = new DateTimeOffset(demoNow.Date, demoNow.Offset);
                 _hourlyStart = demoToday.AddDays(-6);
-                _hourlyWh = DemoPlug.HourlyWh(_hourlyStart, 7 * 24, demoNow);
-                _dailyWh = DemoPlug.DailyWh(demoNow);
+                _hourlyWh = DemoPlug.HourlyWh(_hourlyStart, 7 * 24, demoNow, demoOn);
+                var (demoDailyStart, demoDailyWh) = DemoPlug.DailyHistoryWh(demoNow, demoOn);
+                _dailyHistory = new DailyHistory(demoDailyStart, demoDailyWh);
                 _historyPlugId = plug.Id;
                 _historyForDate = demoNow.Date;
                 _historyError = null;
+                _historyWarning = null;
+#if TEST_BUILD
+                RecLog("historico", "demonstração: 168 horas, " + demoDailyWh.Length
+                    + " dias" + (demoOn ? "" : " (desligada: zerado)"));
+#endif
                 return;
             }
             var source = SourceFor(plug);
             if (source is null)
             {
                 RegisterHistoryFailure("A senha desta tomada não está mais guardada neste celular.");
-                _authBlocked = true;
                 return;
             }
+            if (force) source.ResetAuthBlock();
             var now = DateTimeOffset.Now;
             var today = new DateTimeOffset(now.Year, now.Month, now.Day, 0, 0, 0, now.Offset);
             var hourlyStart = today.AddDays(-6);
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(75));
 
-            var hourlyJson = await source.QueryAsync("get_energy_data",
-                HistorySeries.Parameters(hourlyStart, today.AddDays(1), 60), cts.Token);
-            if (generation != _generation) return;
-            var hourly = HistorySeries.Parse(hourlyJson, hourlyStart.ToUnixTimeSeconds(), 60, out var hourlyProblem,
-                minValues: 7 * 24, maxValues: 7 * 24, now: now);
-            if (hourly is not null)
+            // Cada série é independente: falha de uma não esconde a outra, e erro
+            // só nos meses anteriores não bloqueia o ao vivo nem o mês atual.
+            string? hourlyProblem = null;
+            string? currentProblem = null;
+            string? previousProblem = null;
+            var gotHourly = false;
+            var gotCurrentDaily = false;
+            var authRefused = false;
+
+            try
             {
-                _hourlyWh = hourly;
-                _hourlyStart = hourlyStart;
+                var hourlyJson = await source.QueryAsync("get_energy_data",
+                    HistorySeries.Parameters(hourlyStart, today.AddDays(1), 60), cts.Token);
+                if (generation != _generation) return;
+                var hourly = HistorySeries.Parse(hourlyJson, hourlyStart.ToUnixTimeSeconds(), 60,
+                    out hourlyProblem, minValues: 7 * 24, maxValues: 7 * 24, now: now);
+                if (hourly is not null)
+                {
+                    _hourlyWh = hourly;
+                    _hourlyStart = hourlyStart;
+                    _historyPlugId = plug.Id;
+                    _historyForDate = now.Date;
+                    gotHourly = true;
+                }
+            }
+            catch (Exception ex)
+            {
+                if (generation != _generation) return;
+                hourlyProblem = ex.Message;
+                if (IsAuthError(ex.Message)) authRefused = true;
+            }
+#if TEST_BUILD
+            RecLog("historico", "série por hora " + (gotHourly
+                ? "ok: " + _hourlyWh!.Length + " horas"
+                : "falhou: " + SanitizeError(hourlyProblem)));
+#endif
+
+            var quarters = new List<(DateTime Start, double[] Wh)>();
+            var quarterStarts = DailyHistory.QuarterStarts(now);
+            if (!authRefused) // curto-circuito anti-2203 entre consultas da mesma rodada
+            {
+                foreach (var quarterDay in quarterStarts)
+                {
+                    var isCurrentQuarter = quarterDay == quarterStarts[^1];
+                    try
+                    {
+                        var quarterStart = new DateTimeOffset(quarterDay, now.Offset);
+                        var dailyJson = await source.QueryAsync("get_energy_data",
+                            HistorySeries.Parameters(quarterStart, quarterStart.AddMonths(3), 1440),
+                            cts.Token);
+                        if (generation != _generation) return;
+                        var quarterDays = (quarterStart.AddMonths(3).Date - quarterStart.Date).Days;
+                        var daily = HistorySeries.Parse(dailyJson, quarterStart.ToUnixTimeSeconds(),
+                            1440, out var dailyProblem, minValues: 1, maxValues: quarterDays, now: now);
+                        if (daily is not null)
+                        {
+                            quarters.Add((quarterDay, daily));
+                            if (isCurrentQuarter) gotCurrentDaily = true;
+#if TEST_BUILD
+                            RecLog("historico", "trimestre de "
+                                + quarterDay.ToString("MM/yyyy", PtBr) + " ok: "
+                                + daily.Length + " dias");
+#endif
+                        }
+                        else if (isCurrentQuarter) currentProblem ??= dailyProblem;
+                        else previousProblem ??= dailyProblem;
+                    }
+                    catch (Exception ex)
+                    {
+                        if (generation != _generation) return;
+                        if (isCurrentQuarter) currentProblem ??= ex.Message;
+                        else previousProblem ??= ex.Message;
+                        if (IsAuthError(ex.Message)) { authRefused = true; break; }
+                    }
+                }
+            }
+
+            var combined = DailyHistory.Combine(quarters);
+            if (combined is not null)
+            {
+                _dailyHistory = combined;
                 _historyPlugId = plug.Id;
-                _historyForDate = now.Date;
+                if (combined.SliceForOffset(now, 0) is not { IsComplete: true })
+                    currentProblem ??= "a tomada devolveu dias de menos para fechar o mês (recorte parcial, rotulado na tela)";
             }
+            else if (gotCurrentDaily)
+                currentProblem ??= "a tomada devolveu a série diária quebrada";
 
-            var quarterStart = new DateTimeOffset(now.Year, (now.Month - 1) / 3 * 3 + 1, 1, 0, 0, 0, now.Offset);
-            var dailyJson = await source.QueryAsync("get_energy_data",
-                HistorySeries.Parameters(quarterStart, quarterStart.AddMonths(3), 1440), cts.Token);
-            if (generation != _generation) return;
-            var quarterDays = (quarterStart.AddMonths(3).Date - quarterStart.Date).Days;
-            var daily = HistorySeries.Parse(dailyJson, quarterStart.ToUnixTimeSeconds(), 1440, out var dailyProblem,
-                minValues: 1, maxValues: quarterDays, now: now);
-            string? problem = hourlyProblem;
-            if (daily is not null)
+            if (authRefused)
             {
-                var monthStartIndex = (int)(new DateTime(now.Year, now.Month, 1) - quarterStart.Date).TotalDays;
-                var monthSlice = daily.Skip(monthStartIndex).Take(now.Day).ToArray();
-                // série diária curta demais para cobrir o mês: alinhar por suposição subcontava
-                if (monthSlice.Length == now.Day) _dailyWh = monthSlice;
-                else problem ??= "a tomada devolveu dias de menos para fechar o mês";
+                var authError = new[] { hourlyProblem, currentProblem, previousProblem }
+                    .FirstOrDefault(e => IsAuthError(e));
+                RegisterLoginAuthFailure(plug, authError);
             }
-            else problem ??= dailyProblem;
+            else if (gotHourly || gotCurrentDaily)
+                RegisterLoginSuccess(plug);
 
-            if (problem is null)
+            // Resultado da rodada: completo, parcial (dado bom + aviso) ou falha.
+            var warnings = new List<string>();
+            if (!gotHourly && hourlyProblem is not null)
+                warnings.Add("Sem a série por hora nesta rodada: " + SanitizeError(hourlyProblem));
+            if (!gotCurrentDaily && currentProblem is not null)
+                warnings.Add("Sem a série por dia do mês atual nesta rodada: " + SanitizeError(currentProblem));
+            if (previousProblem is not null)
+                warnings.Add("Meses anteriores indisponíveis nesta rodada: " + SanitizeError(previousProblem));
+            if (gotHourly && gotCurrentDaily && currentProblem is not null)
+                warnings.Add(SanitizeError(currentProblem));
+
+            if (gotHourly || gotCurrentDaily)
             {
                 _historyError = null;
+                _historyWarning = warnings.Count > 0 ? string.Join("\n", warnings) : null;
                 _historyFailures = 0;
-                _nextHistoryUtc = DateTime.MinValue;
+                // parcial: tenta de novo sozinho só daqui a 15 min (manual força)
+                _nextHistoryUtc = warnings.Count > 0
+                    ? DateTime.UtcNow.AddMinutes(15) : DateTime.MinValue;
             }
-            else RegisterHistoryFailure(problem);
+            else
+            {
+                _historyWarning = null;
+                RegisterHistoryFailure(hourlyProblem ?? currentProblem ?? previousProblem
+                    ?? "a tomada não devolveu o histórico");
+            }
+#if TEST_BUILD
+            RecLog("historico", "rodada " + (force ? "manual" : "automática") + " em "
+                + stopwatch.ElapsedMilliseconds + " ms: hora=" + (gotHourly ? "ok" : "falhou")
+                + ", mês atual=" + (gotCurrentDaily ? "ok" : "falhou")
+                + (warnings.Count > 0 ? ", avisos: " + string.Join(" | ", warnings) : ", sem avisos"));
+            if (_dailyHistory is not null && _historyPlugId == plug.Id)
+                for (var offset = 0; offset >= -DailyHistory.MonthsBack; offset--)
+                {
+                    var slice = _dailyHistory.SliceForOffset(now, offset);
+                    RecLog("historico", "mês " + offset + ": " + (slice is null
+                        ? "sem dados"
+                        : slice.DailyWh.Length + " dias desde o dia " + slice.FirstDay
+                            + ", " + slice.TotalKwh.ToString("N2", PtBr) + " kWh"
+                            + (slice.IsComplete ? " (completo)" : " (parcial)")));
+                }
+#endif
         }
         catch (Exception ex)
         {
             if (generation != _generation) return;
+            if (IsAuthError(ex.Message)) RegisterLoginAuthFailure(plug, ex.Message);
             RegisterHistoryFailure(ex.Message);
+#if TEST_BUILD
+            RecLog("erro", "histórico falhou (" + plug.Name + "): " + SanitizeError(ex.Message));
+#endif
         }
         finally
         {
@@ -1385,10 +1807,61 @@ public sealed class MainActivity : Activity
                 e.HasFocus ? 1.5f : 1f);
         field.InputType = password
             ? InputTypes.ClassText | InputTypes.TextVariationPassword
+                | InputTypes.TextFlagNoSuggestions
             : email ? InputTypes.ClassText | InputTypes.TextVariationEmailAddress
+                | InputTypes.TextFlagNoSuggestions
             : number ? InputTypes.ClassNumber | InputTypes.NumberFlagDecimal
             : InputTypes.ClassText;
-        page.AddView(field, new LinearLayout.LayoutParams(
+        if (password || email)
+        {
+            // autofill desligado: o Android não oferece salvar a credencial da
+            // TP-Link no gerenciador do Google (auditoria 0.1.6)
+            field.ImportantForAutofill = ImportantForAutofill.No;
+            field.SetAutofillHints(Array.Empty<string>());
+        }
+        if (!password)
+        {
+            page.AddView(field, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
+            return field;
+        }
+        // olhinho mostrar/ocultar a senha enquanto digita: só visual — ao salvar,
+        // a senha continua cifrada no Keystore como sempre
+        field.SetPadding(Dp(12), Dp(11), Dp(52), Dp(11));
+        var wrap = new FrameLayout(this);
+        wrap.AddView(field, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
+        var eye = new ImageButton(this);
+        eye.SetImageResource(Resource.Drawable.ic_eye_off);
+        eye.SetColorFilter(Ui.Col(this, Resource.Color.pm_muted), PorterDuff.Mode.SrcIn);
+        eye.Background = null;
+        eye.ContentDescription = "Mostrar senha";
+        eye.SetPadding(Dp(12), Dp(12), Dp(12), Dp(12));
+        Ui.AddRipple(this, eye, 999);
+        var eyeLp = new FrameLayout.LayoutParams(Dp(48), Dp(48),
+            GravityFlags.Right | GravityFlags.CenterVertical);
+        wrap.AddView(eye, eyeLp);
+        var shown = false;
+        eye.Click += (_, _) =>
+        {
+            shown = !shown;
+            var selectionStart = field.SelectionStart;
+            var selectionEnd = field.SelectionEnd;
+            field.InputType = InputTypes.ClassText | (shown
+                ? InputTypes.TextVariationVisiblePassword
+                : InputTypes.TextVariationPassword);
+            // trocar o InputType pode resetar fonte/cursor: reaplica e restaura
+            field.SetTypeface(Typeface.Create("sans-serif-medium", TypefaceStyle.Bold), TypefaceStyle.Bold);
+            field.TextSize = 15;
+            var length = field.Text?.Length ?? 0;
+            field.SetSelection(Math.Clamp(selectionStart, 0, length),
+                Math.Clamp(selectionEnd, 0, length));
+            eye.SetImageResource(shown ? Resource.Drawable.ic_eye : Resource.Drawable.ic_eye_off);
+            eye.SetColorFilter(Ui.Col(this,
+                shown ? Resource.Color.pm_amber : Resource.Color.pm_muted), PorterDuff.Mode.SrcIn);
+            eye.ContentDescription = shown ? "Ocultar senha" : "Mostrar senha";
+        };
+        page.AddView(wrap, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
         return field;
     }
@@ -1568,9 +2041,13 @@ public sealed class MainActivity : Activity
                 Alert("Confira a conta", problem + " Não salvei — custo errado em silêncio é pior que nenhum custo.");
                 return;
             }
+            if (!_storage.SaveBilling(candidate))
+            {
+                Alert("Não consegui salvar", "O celular recusou gravar a conta. Tente de novo; se repetir, reinicie o aparelho.");
+                return;
+            }
             _billing = candidate;
             _billDraft = null;
-            _storage.SaveBilling(_billing);
             Toast("Conta salva. Os valores em R$ já usam esta tarifa.");
             UpdateNowViews();
         };
@@ -1619,12 +2096,18 @@ public sealed class MainActivity : Activity
                 pdfBytes = memory.ToArray();
             }
             Toast("Lendo o PDF da conta…");
+#if TEST_BUILD
+            RecLog("pdf", "importação iniciada (" + pdfBytes.Length + " bytes, conteúdo não registrado)");
+#endif
             // PdfPig + importador fora da thread da tela: PDF pesado travava o app (ANR).
             var parsed = await Task.Run(() => ParseBillPdf(pdfBytes));
             ApplyBillPdf(parsed);
         }
         catch (Exception ex)
         {
+#if TEST_BUILD
+            RecLog("erro", "importação de PDF falhou: " + SanitizeError(ex.Message));
+#endif
             Alert("Não consegui importar", ex.Message);
         }
     }
@@ -1633,17 +2116,35 @@ public sealed class MainActivity : Activity
 
     private static BillPdfParsed ParseBillPdf(byte[] pdfBytes)
     {
-        if (!BillPdfReader.TryExtractText(pdfBytes, out var text, out var error))
-            return new BillPdfParsed(error, null, null);
-        var detection = DistributorRegistry.Detect(text);
-        return new BillPdfParsed(null, detection,
-            detection.Model is null ? null : detection.Model.Parse(text));
+        try
+        {
+            if (!BillPdfReader.TryExtractText(pdfBytes, out var text, out var error))
+                return new BillPdfParsed(error, null, null);
+            if (text.Length > BillPdfReader.MaxExtractedChars)
+                return new BillPdfParsed(
+                    "Este PDF é grande demais para ser uma conta de luz. Confira se escolheu o arquivo certo.",
+                    null, null);
+            var detection = DistributorRegistry.Detect(text);
+            return new BillPdfParsed(null, detection,
+                detection.Model is null ? null : detection.Model.Parse(text));
+        }
+        // Alcançável de verdade: todo regex da importação roda com o timeout
+        // explícito de BillRegex (ver BillImport.cs).
+        catch (System.Text.RegularExpressions.RegexMatchTimeoutException)
+        {
+            return new BillPdfParsed(
+                "Este PDF demorou demais para ser lido e foi recusado por segurança. Confira se é a conta original da distribuidora.",
+                null, null);
+        }
     }
 
     private void ApplyBillPdf(BillPdfParsed parsed)
     {
         if (parsed.Error is { } error)
         {
+#if TEST_BUILD
+            RecLog("erro", "PDF recusado: " + SanitizeError(error));
+#endif
             Alert("Não consegui ler o PDF", error);
             return;
         }
@@ -1679,6 +2180,16 @@ public sealed class MainActivity : Activity
             if (index >= 0) fields.Flag.SetSelection(index);
         }
         fields.Recalc();
+#if TEST_BUILD
+        RecLog("pdf", "importação ok; campos lidos: "
+            + string.Join(", ", new[]
+            {
+                result.FoundTariff ? "tarifa" : null,
+                result.FoundFlag ? "bandeira" : null,
+                result.FoundIcms ? "ICMS" : null,
+                result.FoundPisCofins ? "PIS/COFINS" : null,
+            }.Where(x => x is not null)) + " (valores não registrados)");
+#endif
         var found = new List<string>();
         if (result.FoundTariff) found.Add("tarifa");
         if (result.FoundFlag) found.Add("bandeira");
@@ -1779,8 +2290,14 @@ public sealed class MainActivity : Activity
                 {
                     var wasSelected = SelectedPlug?.Id == plug.Id;
                     _plugs.Remove(plug);
-                    _storage.SavePlugs(_plugs);
+                    if (!_storage.SavePlugs(_plugs))
+                    {
+                        _plugs.Add(plug);
+                        Toast("Não consegui excluir: o celular recusou gravar. Tente de novo.");
+                        return;
+                    }
                     _storage.DeletePassword(plug.Id);
+                    _storage.SaveLoginBudget(plug.Id, LoginBudgetState.Empty);
                     if (wasSelected || _sourcePlugId == plug.Id)
                     {
                         // sem isto o dado da excluída aparecia como da próxima tomada
@@ -1829,11 +2346,56 @@ public sealed class MainActivity : Activity
         var form = new LinearLayout(this) { Orientation = Orientation.Vertical };
         form.SetPadding(Dp(22), Dp(4), Dp(22), Dp(8));
         var name = Field(form, "Nome (ex.: PC, Ventilador)", existing?.Name ?? "");
-        var host = Field(form, "IP da tomada (ex.: 192.168.18.145)", existing?.Host ?? "");
-        host.InputType = InputTypes.ClassText;
+        // cadastro antigo com ":80" aparece já normalizado, só o IP
+        var host = Field(form, "IP da tomada, só números (ex.: 192.168.1.50)",
+            existing is null ? "" : PlugHost.NormalizeLocal(existing.Host) ?? existing.Host);
+        host.InputType = InputTypes.ClassText | InputTypes.TextFlagNoSuggestions;
+        host.ImportantForAutofill = ImportantForAutofill.No;
         var email = Field(form, "E-mail da conta TP-Link", existing?.Email ?? "", email: true);
         var password = Field(form, existing is null ? "Senha da conta TP-Link" : "Senha da conta TP-Link (em branco mantém a atual)",
             "", password: true);
+
+        // Permissão explícita do protocolo antigo, por tomada, padrão desligado.
+        var legacyRow = new LinearLayout(this) { Orientation = Orientation.Horizontal };
+        legacyRow.SetGravity(GravityFlags.CenterVertical);
+        var legacyLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
+        legacyLp.SetMargins(0, Dp(16), 0, 0);
+        var legacyCheck = new CheckBox(this) { Checked = existing?.AllowLegacyProtocol ?? false };
+        legacyCheck.ContentDescription = "Permitir protocolo antigo (securePassthrough)";
+        legacyRow.AddView(legacyCheck);
+        var legacyLabel = Ui.Label(this, "Permitir protocolo antigo (securePassthrough)",
+            14, bold: true);
+        legacyRow.AddView(legacyLabel,
+            new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f));
+        form.AddView(legacyRow, legacyLp);
+        var legacyWarning = Ui.Label(this,
+            "Desligado é o seguro e basta para P110/P115 atuais. Ligue só se esta tomada "
+            + "antiga não responder de outro jeito: nesse protocolo, um aparelho falso na "
+            + "sua rede Wi-Fi poderia receber a senha da conta TP-Link. Nunca ligue em rede "
+            + "de visitas ou compartilhada.",
+            12.5f, bold: true, colorResource: Resource.Color.pm_red);
+        legacyWarning.SetLineSpacing(0, 1.4f);
+        form.AddView(legacyWarning);
+        legacyCheck.CheckedChange += (_, e) =>
+        {
+            if (!e.IsChecked) return;
+            ShowStyled(new AlertDialog.Builder(this)!
+                .SetTitle("Permitir o protocolo antigo?")!
+                .SetMessage("Nesse protocolo (securePassthrough), quem responder no IP da "
+                    + "tomada escolhe a chave da sessão e pode receber a senha da conta "
+                    + "TP-Link de forma recuperável. Um aparelho falso ou comprometido na "
+                    + "mesma rede Wi-Fi poderia se passar pela tomada.\n\n"
+                    + "Só permita se a tomada for antiga, não responder sem isso e a rede "
+                    + "for só sua.")!
+                .SetNegativeButton("Não permitir", (_, _) => legacyCheck.Checked = false)!
+                .SetPositiveButton("Entendi, permitir", (_, _) =>
+                {
+#if TEST_BUILD
+                    RecLog("cadastro", "protocolo antigo permitido explicitamente pelo usuário");
+#endif
+                })!);
+        };
 
         var scroll = new ScrollView(this);
         scroll.AddView(form);
@@ -1846,32 +2408,73 @@ public sealed class MainActivity : Activity
         dialog.Window?.SetBackgroundDrawable(
             Ui.Rounded(this, Ui.Col(this, Resource.Color.pm_card), 24,
                 Ui.Col(this, Resource.Color.pm_line)));
+        // FLAG_SECURE enquanto o formulário com senha está aberto: sem screenshot
+        // e sem miniatura em aplicativos recentes.
+        Window?.AddFlags(WindowManagerFlags.Secure);
+        dialog.Window?.AddFlags(WindowManagerFlags.Secure);
+        dialog.DismissEvent += (_, _) =>
+        {
+            // auto-ocultar e limpar a senha digitada ao fechar, sempre
+            password.InputType = InputTypes.ClassText | InputTypes.TextVariationPassword
+                | InputTypes.TextFlagNoSuggestions;
+            password.Text = "";
+            Window?.ClearFlags(WindowManagerFlags.Secure);
+        };
         dialog.Show();
         StyleDialogButtons(dialog);
         dialog.GetButton((int)DialogButtonType.Positive)!.Click += async (_, _) =>
         {
-            var plugName = (name.Text ?? "").Trim();
-            var plugHost = (host.Text ?? "").Trim();
-            var plugEmail = (email.Text ?? "").Trim();
-            var plugPassword = password.Text ?? "";
+            var plugName = PlugInput.CleanName(name.Text);
+            var plugHostRaw = (host.Text ?? "").Trim();
+            var plugEmail = (email.Text ?? "").Trim().ToLowerInvariant();
+            var typedPassword = password.Text ?? "";
+            var plugPassword = typedPassword;
             if (plugPassword.Length == 0 && existing is not null)
                 plugPassword = _storage.LoadPassword(existing.Id) ?? "";
-            if (plugName.Length == 0 || plugHost.Length == 0 || plugEmail.Length == 0 || plugPassword.Length == 0)
+            if (plugName is null || plugHostRaw.Length == 0 || plugEmail.Length == 0
+                || plugPassword.Length == 0)
             {
                 Toast("Preencha nome, IP, e-mail e senha.");
                 return;
             }
-            if (PlugHost.ValidateLocal(plugHost) is { } hostProblem)
+            if (!PlugInput.LooksLikeEmail(plugEmail))
+            {
+                Alert("E-mail da conta TP-Link", "Confira o e-mail: ele precisa ter um @ e caber no cadastro.");
+                return;
+            }
+            if (PlugHost.ValidateLocal(plugHostRaw) is { } hostProblem)
             {
                 Alert("Endereço da tomada", hostProblem);
+                return;
+            }
+            var plugHost = PlugHost.NormalizeLocal(plugHostRaw)!;
+            var allowLegacy = legacyCheck.Checked;
+            var entryId = existing?.Id ?? Guid.NewGuid().ToString("N");
+            var entry = new PlugEntry(entryId, plugName, plugHost, plugEmail, allowLegacy);
+
+            // Orçamento anti-2203: credencial corrigida zera; repetir o mesmo
+            // cadastro errado não fura o resfriamento reabrindo o formulário.
+            var storedPassword = existing is null ? null : _storage.LoadPassword(existing.Id);
+            var credentialsChanged = existing is null
+                || existing.Host != plugHost || existing.Email != plugEmail
+                || (typedPassword.Length > 0 && typedPassword != storedPassword)
+                || existing.AllowLegacyProtocol != allowLegacy;
+            if (credentialsChanged)
+                _storage.SaveLoginBudget(entryId, LoginBudget.ResetForCredentialEdit());
+            else if (!LoginBudget.CanAttempt(_storage.LoadLoginBudget(entryId),
+                    DateTimeOffset.Now, explicitAction: true, out var budgetReason))
+            {
+                Alert("Login pausado", budgetReason ?? "Login pausado para não travar a conta.");
                 return;
             }
 
             var button = dialog.GetButton((int)DialogButtonType.Positive)!;
             button.Enabled = false;
             button.Text = "Testando…";
+            var stopwatch = System.Diagnostics.Stopwatch.StartNew();
             string? testError = null;
-            var testSource = new TapoClientPowerSource(plugHost, plugEmail, plugPassword);
+            var testSource = new TapoClientPowerSource(plugHost, plugEmail, plugPassword,
+                allowLegacy);
             try
             {
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(35));
@@ -1880,36 +2483,53 @@ public sealed class MainActivity : Activity
             }
             catch (Exception ex) { testError = ex.Message; }
             finally { testSource.Dispose(); }
+#if TEST_BUILD
+            RecLog("cadastro", "teste de " + plugName + " (" + PlugHost.Mask(plugHost)
+                + ", protocolo antigo " + (allowLegacy ? "permitido" : "desligado") + ") "
+                + (testError is null ? "ok" : "falhou: " + SanitizeError(testError))
+                + " em " + stopwatch.ElapsedMilliseconds + " ms");
+#endif
+            if (testError is null)
+                _storage.SaveLoginBudget(entryId, LoginBudget.RecordSuccess());
+            else if (IsAuthError(testError))
+                RegisterLoginAuthFailure(entry, testError);
 
             void Save()
             {
-                try
+                // Senha primeiro: se o cofre recusar, nada muda — nem cadastro novo
+                // com senha velha ativa em silêncio, nem edição pela metade.
+                if (!_storage.SavePassword(entry.Id, plugPassword))
                 {
-                    var entry = existing is null
-                        ? new PlugEntry(Guid.NewGuid().ToString("N"), plugName, plugHost, plugEmail)
-                        : existing with { Name = plugName, Host = plugHost, Email = plugEmail };
-                    if (existing is null) _plugs.Add(entry);
-                    else
-                    {
-                        var index = _plugs.IndexOf(existing);
-                        if (index >= 0) _plugs[index] = entry; else _plugs.Add(entry);
-                    }
-                    _storage.SavePlugs(_plugs);
-                    var passwordSaved = _storage.SavePassword(entry.Id, plugPassword);
-                    _storage.SelectedPlugId = entry.Id;
-                    ResetPlugState();
-                    dialog.Dismiss();
-                    ShowTab("agora");
-                    if (!passwordSaved)
-                        Alert("Senha não guardada",
-                            "O cofre de senhas do Android recusou guardar a senha desta tomada. "
-                            + "O cadastro foi salvo, mas você vai precisar digitar a senha de novo em Tomadas > Editar. "
-                            + "Se repetir, reinicie o celular e tente outra vez.");
+                    Alert("Senha não guardada",
+                        "O cofre de senhas do Android recusou guardar a senha, então NÃO salvei "
+                        + "nada: o cadastro anterior (se havia) continua como estava. "
+                        + "Reinicie o celular e tente outra vez.");
+#if TEST_BUILD
+                    RecLog("erro", "cofre recusou a senha; cadastro não salvo");
+#endif
+                    return;
                 }
-                catch (Exception ex)
+                var previous = _plugs.ToList();
+                if (existing is null) _plugs.Add(entry);
+                else
                 {
-                    Alert("Não consegui salvar", "Algo falhou ao salvar a tomada: " + ex.Message);
+                    var index = _plugs.IndexOf(existing);
+                    if (index >= 0) _plugs[index] = entry; else _plugs.Add(entry);
                 }
+                if (!_storage.SavePlugs(_plugs))
+                {
+                    _plugs = previous;
+                    // desfaz a senha nova: volta a anterior ou apaga a de cadastro novo
+                    if (storedPassword is not null) _storage.SavePassword(entry.Id, storedPassword);
+                    else _storage.DeletePassword(entry.Id);
+                    Alert("Não consegui salvar",
+                        "O celular recusou gravar o cadastro, então desfiz a troca de senha. Tente de novo.");
+                    return;
+                }
+                _storage.SelectedPlugId = entry.Id;
+                ResetPlugState();
+                dialog.Dismiss();
+                ShowTab("agora");
             }
 
             if (testError is null)

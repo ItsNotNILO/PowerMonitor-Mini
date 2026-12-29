@@ -1,7 +1,7 @@
 namespace PowerMonitor.Mini.Core;
 
 /// <summary>
-/// Tomada FAKE de demonstração (pedido do Danilo, 27/12/2026, fora de casa): dados
+/// Tomada FAKE de demonstração: dados
 /// simulados realistas para testar o app sem a tomada real. Não gera tráfego de rede,
 /// não pede senha e é sempre marcada como DEMONSTRAÇÃO na tela — nunca pode ser
 /// confundida com medição real. O perfil imita um PC: madrugada quase parado, manhã
@@ -89,19 +89,23 @@ public static class DemoPlug
         return totalWh / 1000.0;
     }
 
-    /// <summary>kWh de hoje até agora (desde 00h00).</summary>
-    public static double TodayKwh(DateTimeOffset now) =>
-        EnergyKwh(new DateTimeOffset(now.Date, now.Offset), now);
+    /// <summary>kWh de hoje até agora (desde 00h00). Desligada não soma:
+    /// demonstração desligada mostrando consumo era incoerência interna.</summary>
+    public static double TodayKwh(DateTimeOffset now, bool isOn = true) =>
+        isOn ? EnergyKwh(new DateTimeOffset(now.Date, now.Offset), now) : 0;
 
-    /// <summary>kWh do mês até agora (dias anteriores inteiros + hoje parcial).</summary>
-    public static double MonthKwh(DateTimeOffset now) =>
-        EnergyKwh(new DateTimeOffset(now.Year, now.Month, 1, 0, 0, 0, now.Offset), now);
+    /// <summary>kWh do mês até agora (dias anteriores inteiros + hoje parcial).
+    /// Desligada não soma.</summary>
+    public static double MonthKwh(DateTimeOffset now, bool isOn = true) =>
+        isOn ? EnergyKwh(new DateTimeOffset(now.Year, now.Month, 1, 0, 0, 0, now.Offset), now) : 0;
 
     /// <summary>Série horária em Wh a partir de <paramref name="start"/> (horas futuras = 0),
     /// no mesmo formato que a Tapo entrega ao histórico.</summary>
-    public static double[] HourlyWh(DateTimeOffset start, int hours, DateTimeOffset now)
+    public static double[] HourlyWh(DateTimeOffset start, int hours, DateTimeOffset now,
+        bool isOn = true)
     {
         var values = new double[hours];
+        if (!isOn) return values; // desligada: histórico simulado zerado, não soma
         for (var i = 0; i < hours; i++)
         {
             var hourStart = start.AddHours(i);
@@ -114,14 +118,37 @@ public static class DemoPlug
     }
 
     /// <summary>Série diária em Wh dos dias do mês até hoje (dia atual parcial).</summary>
-    public static double[] DailyWh(DateTimeOffset now)
+    public static double[] DailyWh(DateTimeOffset now) =>
+        DailyWhRange(new DateTime(now.Year, now.Month, 1), now);
+
+    /// <summary>
+    /// Série diária simulada do mês mais antigo navegável (atual − 3) até hoje, no
+    /// mesmo formato da série real: a navegação de meses do Histórico tem que dar
+    /// para ver na demonstração, sem a tomada de verdade (0.1.6).
+    /// </summary>
+    public static (DateTime Start, double[] Wh) DailyHistoryWh(DateTimeOffset now,
+        bool isOn = true)
     {
-        var values = new double[now.Day];
-        for (var day = 1; day <= now.Day; day++)
+        var start = DailyHistory.EarliestMonth(now);
+        if (!isOn)
         {
-            var dayStart = new DateTimeOffset(now.Year, now.Month, day, 0, 0, 0, now.Offset);
-            var dayEnd = day == now.Day ? now : dayStart.AddDays(1);
-            values[day - 1] = Math.Round(EnergyKwh(dayStart, dayEnd) * 1000);
+            var days = (now.Date - start.Date).Days + 1;
+            return (start, new double[days]);
+        }
+        return (start, DailyWhRange(start, now));
+    }
+
+    /// <summary>Wh por dia de <paramref name="firstDay"/> até hoje (dia atual parcial).</summary>
+    private static double[] DailyWhRange(DateTime firstDay, DateTimeOffset now)
+    {
+        var days = (now.Date - firstDay.Date).Days + 1;
+        var values = new double[days];
+        for (var i = 0; i < days; i++)
+        {
+            var day = firstDay.Date.AddDays(i);
+            var dayStart = new DateTimeOffset(day, now.Offset);
+            var dayEnd = day == now.Date ? now : dayStart.AddDays(1);
+            values[i] = Math.Round(EnergyKwh(dayStart, dayEnd) * 1000);
         }
         return values;
     }

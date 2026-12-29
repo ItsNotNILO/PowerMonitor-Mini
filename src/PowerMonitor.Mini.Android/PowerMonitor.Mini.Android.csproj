@@ -5,8 +5,8 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <ApplicationId>com.itsnotnilo.powermonitor.mini</ApplicationId>
-    <ApplicationVersion>6</ApplicationVersion>
-    <ApplicationDisplayVersion>0.1.5</ApplicationDisplayVersion>
+    <ApplicationVersion>8</ApplicationVersion>
+    <ApplicationDisplayVersion>0.1.7</ApplicationDisplayVersion>
     <SupportedOSPlatformVersion>26.0</SupportedOSPlatformVersion>
     <RuntimeIdentifiers>android-arm64</RuntimeIdentifiers>
     <!-- Sem trim/AOT: o cliente Tapo usa reflexão no transporte interno (igual ao desktop) e o PdfPig também;
@@ -14,6 +14,9 @@
     <PublishTrimmed>false</PublishTrimmed>
     <RunAOTCompilation>false</RunAOTCompilation>
     <AndroidPackageFormat>apk</AndroidPackageFormat>
+    <!-- Versão de teste (build.sh TEST_BUILD=1): compila o gravador de teste.
+         Sem a propriedade, o gravador fica fora da compilação (APK limpo). -->
+    <DefineConstants Condition="'$(TestBuild)'=='true'">$(DefineConstants);TEST_BUILD</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\PowerMonitor.Core\PowerMonitor.Core.csproj" />

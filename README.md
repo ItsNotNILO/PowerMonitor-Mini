@@ -13,11 +13,10 @@ PC desligado (ou quebrado) e você querendo saber quanto o aparelho está
 gastando — ou desligar o ventilador de madrugada sem levantar da cama e
 sem abrir o aplicativo da tomada.
 
-> **Estado atual:** versão 0.1.5 em **pré-release**:
-> [baixar o APK](https://github.com/ItsNotNILO/PowerMonitor-Mini/releases/tag/v0.1.5).
-> Validado com a tomada de demonstração e com PDF real de conta de luz;
-> **ainda não testado numa tomada Tapo real pelo autor** — quem baixar
-> testa por conta própria e pode reportar nas issues.
+> **Estado atual:** versão **0.1.7**, a primeira estável. Testada numa
+> **Tapo P110 real** pelo autor (conectou, liga/desliga confirmado pela
+> tomada, histórico completo e PDF real de conta de luz importado) e com as
+> correções de uma auditoria interna de segurança/bugs.
 
 ## O que ele faz
 
@@ -27,9 +26,9 @@ sem abrir o aplicativo da tomada.
   ¹/² — só a vigente acesa, conforme a sua conta).
 - **Liga/desliga** a tomada pelo celular. Desligar pede confirmação, para
   um toque acidental não derrubar nada.
-- **Histórico**: gráfico por hora (últimas 24 h) e por dia (mês atual),
-  puxado da memória da própria tomada ao abrir o app. Nada roda em
-  segundo plano gastando bateria.
+- **Histórico**: gráfico por hora (últimas 24 h) e por dia, com navegação
+  pelo mês atual e até 3 meses anteriores, puxado da memória da própria
+  tomada ao abrir o app. Nada roda em segundo plano gastando bateria.
 - **Conta de luz**: importa o **PDF da conta** e preenche distribuidora,
   tarifa, bandeira, ICMS e PIS/COFINS sozinho — é assim que o custo em
   R$ fica certo, com imposto e bandeira, não só o kWh cru. Também dá
@@ -44,7 +43,7 @@ sem abrir o aplicativo da tomada.
 
 O app é distribuído como APK direto, fora da Play Store:
 
-1. Baixe o APK da [pré-release](https://github.com/ItsNotNILO/PowerMonitor-Mini/releases/tag/v0.1.5).
+1. Baixe o APK da [versão 0.1.7](https://github.com/ItsNotNILO/PowerMonitor-Mini/releases/tag/v0.1.7).
 2. Toque no arquivo e permita **"instalar aplicativos de fontes
    desconhecidas"** para o aplicativo que você usou para abrir
    (Arquivos/Chrome).
@@ -65,10 +64,17 @@ Hoje o Mini fala com **Tapo P110/P115** (as que medem energia):
 3. **Salvar e testar**: o app fala com a tomada na hora e, se não
    responder, explica o motivo provável.
 
-A senha fica cifrada com chave do **Android Keystore**, nunca sai do
-celular e o backup do Android está desligado para este app. Por
-segurança, ela só é enviada para endereço da rede de casa — IP público
-ou domínio é recusado no cadastro.
+A senha fica cifrada com chave do **Android Keystore** e o backup do
+Android está desligado para este app. Sendo preciso: para entrar na
+tomada, o app usa a senha (ou hashes/provas dela) **só na conversa com a
+tomada, na rede de casa** — ela não vai para nuvem, analytics nem
+servidor nenhum. Só **IP privado literal** de casa é aceito no cadastro
+(nome, `.local`, loopback e porta diferente são recusados), conferido de
+novo ao conectar. O protocolo antigo das Tapo (securePassthrough), em que
+um aparelho falso na rede poderia receber a senha, **não é usado sozinho**:
+só com permissão explícita por tomada, padrão desligado — P110/P115
+atuais não precisam. Se a tomada recusar o login, o app para de tentar
+sozinho (orçamento de tentativas anti-trava 2203, guardado no aparelho).
 
 Dica: reserve o IP da tomada no roteador (DHCP fixo pelo MAC), senão o
 IP pode mudar um dia e o app perde a tomada até você editar o cadastro.
@@ -87,9 +93,10 @@ IP pode mudar um dia e o app perde a tomada até você editar o cadastro.
   total diário). O Mini não guarda banco próprio de consumo: resetou ou
   trocou a tomada, o histórico antigo vai junto. O arquivo de longo
   prazo continua sendo o PowerMonitor de desktop.
-- Se a tomada só responder pelo protocolo interno antigo, o app mostra
-  os watts ao vivo, mas liga/desliga e histórico ficam indisponíveis —
-  a tela avisa em vez de fingir.
+- Se a tomada só responder pelo protocolo antigo, o app avisa e não usa
+  esse caminho sem a sua permissão explícita ao editar a tomada; com a
+  permissão, mostra os watts ao vivo, mas liga/desliga e histórico ficam
+  indisponíveis — a tela avisa em vez de fingir.
 - Sem Play Store: atualização é baixar o APK novo e instalar por cima
   (mantém tomadas, senha e conta).
 
@@ -114,9 +121,17 @@ SDK. Com os caminhos padrão do ambiente do mantenedor, basta:
 
 O script roda os testes, compila em Release (sempre build limpo),
 confere o APK gerado (um único ícone, classe presente, bibliotecas
-nativas, assinatura) e deixa o resultado em `dist/`. Caminhos podem ser
-ajustados por variáveis de ambiente (`DOTNET`, `JAVA_HOME`,
-`ANDROID_SDK_ROOT`, `OUT_DIR`).
+nativas, impressão digital do certificado oficial) e deixa o resultado
+em `dist/`. Caminhos podem ser ajustados por variáveis de ambiente
+(`DOTNET`, `JAVA_HOME`, `ANDROID_SDK_ROOT`, `OUT_DIR`).
+
+`TEST_BUILD=1 ./build.sh` gera a versão de teste, com um gravador de
+teste (botão "Gravar teste" que gera um `.txt` compartilhável sem senha,
+sem e-mail e com IP mascarado). Na compilação normal o gravador fica
+fora do código compilado, e o gate do build prova a ausência dele.
+
+Impressão digital do certificado oficial (SHA-256), para conferir que o
+APK é o oficial: `9615ed4c43cbedc33df5c666b5fdb423b35dbf64acd01924afaff21ccb68d922`.
 
 A **chave de assinatura oficial não faz parte deste repositório**. Sem
 ela, o APK sai com assinatura de teste: instala e funciona, mas não

@@ -14,7 +14,7 @@ using PowerMonitor.Tapo;
 namespace PowerMonitor.Mini.Android;
 
 /// <summary>
-/// PowerMonitor Mini 0.1.7: monitora tomadas Tapo direto do celular, pela rede Wi-Fi de casa,
+/// PowerMonitor Mini 0.1.8: monitora tomadas Tapo direto do celular, pela rede Wi-Fi de casa,
 /// com o PC desligado e sem internet/nuvem. Quatro telas: Agora, Histórico, Conta, Tomadas.
 /// Esta é a ÚNICA declaração da activity (o AndroidManifest.xml não declara activity):
 /// na 0.1.0 havia as duas e o launcher mostrava dois ícones, um para uma classe inexistente.

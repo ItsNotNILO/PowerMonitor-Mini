@@ -13,10 +13,12 @@ PC desligado (ou quebrado) e você querendo saber quanto o aparelho está
 gastando — ou desligar o ventilador de madrugada sem levantar da cama e
 sem abrir o aplicativo da tomada.
 
-> **Estado atual:** versão **0.1.7**, a primeira estável. Testada numa
-> **Tapo P110 real** pelo autor (conectou, liga/desliga confirmado pela
-> tomada, histórico completo e PDF real de conta de luz importado) e com as
-> correções de uma auditoria interna de segurança/bugs.
+> **Estado atual:** versão **0.1.8**. A 0.1.7 foi a primeira estável,
+> testada numa **Tapo P110 real** pelo autor (conectou, liga/desliga
+> confirmado pela tomada, histórico completo e PDF real de conta de luz
+> importado). A 0.1.8 troca o leitor de PDF pelo pacote oficial do projeto
+> PdfPig, na versão com a correção da recursão sem limite com PDF montado
+> (auditoria interna de 31/12/2026).
 
 ## O que ele faz
 
@@ -43,7 +45,7 @@ sem abrir o aplicativo da tomada.
 
 O app é distribuído como APK direto, fora da Play Store:
 
-1. Baixe o APK da [versão 0.1.7](https://github.com/ItsNotNILO/PowerMonitor-Mini/releases/tag/v0.1.7).
+1. Baixe o APK da [versão 0.1.8](https://github.com/ItsNotNILO/PowerMonitor-Mini/releases/tag/v0.1.8).
 2. Toque no arquivo e permita **"instalar aplicativos de fontes
    desconhecidas"** para o aplicativo que você usou para abrir
    (Arquivos/Chrome).
